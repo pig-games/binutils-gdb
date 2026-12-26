@@ -642,6 +642,9 @@ do_scrub_chars (size_t (*get) (char *, size_t), char *tostart, size_t tolen)
 	      from = fromend = one_char_buf + 1;
 	      fromlen = 1;
 	      UNGET ('\n');
+#ifdef TC_TRACK_INSERTED_QUOTE
+	      input_scrub_inserted_quote (to);
+#endif
 	      PUT (quotechar);
 	    }
 	  else if (ch == quotechar)

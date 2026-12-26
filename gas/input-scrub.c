@@ -79,6 +79,25 @@ static size_t sb_index = -1;
 /* If we are reading from an sb structure, this is it.  */
 static sb from_sb;
 
+#ifdef TC_TRACK_INSERTED_QUOTE
+/* Strict string consumers need to distinguish EOF recovery from a real
+   delimiter.  Keep an offset because the input buffer can move or grow.  */
+static size_t inserted_quote;
+
+void
+input_scrub_inserted_quote (const char *p)
+{
+  inserted_quote = p - (sb_index == (size_t) -1 ? buffer_start : from_sb.ptr);
+}
+
+bool
+input_scrub_is_inserted_quote (const char *p)
+{
+  const char *base = sb_index == (size_t) -1 ? buffer_start : from_sb.ptr;
+  return inserted_quote != 0 && p == base + inserted_quote;
+}
+#endif
+
 /* Should we do a conditional check on from_sb? */
 static enum expansion from_sb_expansion = expanding_none;
 
@@ -106,6 +125,9 @@ static unsigned int logical_input_line;
 
 /* Struct used to save the state of the input handler during include files */
 struct input_save {
+#ifdef TC_TRACK_INSERTED_QUOTE
+  size_t              inserted_quote;
+#endif
   char *              buffer_start;
   char *              partial_where;
   size_t              partial_size;
@@ -161,6 +183,10 @@ input_scrub_push (char *saved_position)
   saved->buffer_start = buffer_start;
   saved->partial_where = partial_where;
   saved->partial_size = partial_size;
+#ifdef TC_TRACK_INSERTED_QUOTE
+  saved->inserted_quote = inserted_quote;
+  inserted_quote = 0;
+#endif
   saved->buffer_length = buffer_length;
   saved->physical_input_file = physical_input_file;
   saved->logical_input_file = logical_input_file;
@@ -198,6 +224,9 @@ input_scrub_pop (struct input_save *saved)
   from_sb_expansion = saved->from_sb_expansion;
   partial_where = saved->partial_where;
   partial_size = saved->partial_size;
+#ifdef TC_TRACK_INSERTED_QUOTE
+  inserted_quote = saved->inserted_quote;
+#endif
   next_saved_file = saved->next_saved_file;
   memcpy (save_source, saved->save_source, sizeof (save_source));
 
@@ -236,6 +265,9 @@ char *
 input_scrub_new_file (const char *filename)
 {
   input_file_open (filename, !flag_no_comments);
+#ifdef TC_TRACK_INSERTED_QUOTE
+  inserted_quote = 0;
+#endif
   physical_input_file = filename[0] ? filename : _("{standard input}");
   physical_input_line = 0;
 
@@ -291,13 +323,12 @@ input_scrub_include_sb (sb *from, char *position, enum expansion expansion)
       /* Add the sentinel required by read.c.  */
       sb_add_char (&from_sb, '\n');
     }
+  sb_index = 1;
   sb_scrub_and_add_sb (&from_sb, from);
 
   /* Make sure the parser looks at defined contents when it scans for
      e.g. end-of-line at the end of a macro.  */
   sb_terminate (&from_sb);
-
-  sb_index = 1;
 
   /* These variables are reset by input_scrub_push.  Restore them
      since we are, after all, still at the same point in the file.  */
@@ -349,6 +380,13 @@ input_scrub_next_buffer (char **bufp)
 
   if (partial_size)
     {
+#ifdef TC_TRACK_INSERTED_QUOTE
+      if (inserted_quote)
+        {
+          size_t consumed = partial_where - (buffer_start + BEFORE_SIZE);
+          inserted_quote = inserted_quote > consumed ? inserted_quote - consumed : 0;
+        }
+#endif
       memmove (buffer_start + BEFORE_SIZE, partial_where, partial_size);
       memcpy (buffer_start + BEFORE_SIZE, save_source, AFTER_SIZE);
     }

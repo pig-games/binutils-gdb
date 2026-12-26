@@ -1,0 +1,135 @@
+Apollo GAS with opForge
+=======================
+
+This optional m68k pseudo-op takes a single instruction after GCC substitutes
+the operands. GCC, the stock assembler, the linker and the SDK stay installed
+as they are. The compiler option -B selects a directory containing only as.
+
+Build on macOS or Linux
+-----------------------
+
+Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
+253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
+worktree at 6d8174799b3a9925c06da989a8a4701aa8eacd47. Use paths without spaces.
+Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
+development files. The enabled build also needs Rust and Cargo with access
+to the locked dependencies. Tests use Python 3.9+ and Apollo GCC 6.50-Dev.
+
+From the binutils root, choose two new output directories. For example,
+
+    root=$PWD
+    forge=/absolute/path/to/opForge
+    gccroot=$HOME/ApolloCrossDev/Compilers/GCC-6.50-Dev
+    work=$(mktemp -d)
+    gas/build-apollo-as.sh "$work/stock"
+    gas/build-apollo-as.sh "$work/with" "$forge"
+    python3 gas/testsuite/gas/m68k/opforge/check.py "$gccroot" "$work/stock" "$work/with"
+
+The script builds all-gas out of tree. It never runs make install. Omitting
+the opForge path leaves the assembler independent of Rust. With that path,
+the script links the release-ffi archive and the host libraries listed by
+rustc. The explicit archive avoids a loader search path or a second library
+that could drift from the header. The executable is larger and must be
+rebuilt when opForge changes. Keep release-ffi for unwind containment.
+The build keeps the usual warnings for existing Amiga BFD pointer types.
+
+For distribution build once per host architecture with that host's tools.
+Keep bin/as in a separate directory and preserve the applicable licenses
+and corresponding sources for both projects. Check host dependencies with
+otool -L or readelf -d. No libopforge shared object is needed. The intermediate
+rust/ directory in the build tree can be discarded after linking. Use a fresh
+directory to change build settings.
+
+Use from C or C++
+-----------------
+
+    unsigned add(unsigned a, unsigned b)
+    {
+        __asm__ volatile (".opforge \"add.l %1,%0\""
+                          : "+d"(a) : "d"(b) : "cc");
+        return a;
+    }
+
+A direct GAS file can use .opforge "add.l d1,d0" on its own line. To build
+the examples with the original linker and a separately compiled caller,
+
+    examples=$root/gas/testsuite/gas/m68k/opforge
+    cc=$gccroot/bin/m68k-amigaos-gcc
+    flags="-noixemul -O2 -m68080 -m68881 -ffast-math -fomit-frame-pointer -DREGPARM=4 -g"
+    cd "$work"
+    "$work/with/bin/as" --traditional-format -m68080 -o direct.o "$examples/direct.s"
+    "$cc" $flags -B"$work/with/bin/" -c "$examples/inline.c" -o inline.o
+    "$cc" $flags -c "$examples/main.c" -o main.o
+    "$cc" $flags main.o inline.o -o probe
+
+The probe returns zero if it stores 32 and returns 33 from add. Transfer it
+to a compatible Amiga to test execution. Record the board, FPGA build and
+exit status. An object or successful link cannot establish hardware behavior.
+
+Use GCC constraints for every input and output and declare condition codes
+and memory effects. The inline example exercises +d, d, i and a, including a
+memory clobber on the store. A C++-enabled Apollo installation can compile
+the same example with m68k-amigaos-g++. The test reports a skip if absent.
+
+Instruction contract
+--------------------
+
+The effective GAS CPU must be 68080. Use one unescaped double-quoted string
+of 1 to 256 ASCII bytes. No NUL, newline, trailing tokens, instruction
+separators or comments inside the string. The usual GAS scrubber runs first.
+The handler rejects backslashes before GAS can normalize them. An optional
+scrubber marker distinguishes a real closing quote from a synthetic one at
+EOF, preserving GAS recovery for ordinary strings and nested inputs.
+
+Use nop, register or simple register-indirect move/add/sub, literal immediate
+moveq/addq/subq, or three-D-register padd.b/padd.w. Normal opForge size and
+operand checks apply. Generic immediates can be shortened by GAS. Use the
+explicit quick form when legal. The API rejects labels, directives, macros,
+absolute addresses, PC-relative expressions and symbolic references.
+See documentation/libopforge-c-api.md in opForge for the exact API contract.
+
+Only a complete fragment reaches frag_more. Ordinary instructions and these
+fragments share CPU initialization and the pending-code-label and debug
+bookkeeping. GAS retains section position, alignment, relaxation, Hunk records
+and all relocation decisions. A future extension could map typed opForge
+fixups to GAS fixS records after validating width, offset, addend, symbol and
+PC bias. Larger blocks need a GCC length model and branch-range tests first.
+
+The AMMX assembly and inline probes use PADD.B D0,D1,D2. The Core 12895
+decoder lists the instruction as implemented. With the three low registers
+its words are FE00 1210. The installed disassembler does not decode that
+AMMX instruction, so the test inspects the bytes. The C probe pins existing
+D registers for this encoding check. It requires no vector allocation.
+The example program does not call the AMMX probe.
+
+https://github.com/ApolloTeam-dev/ApolloKnowledgeBase/blob/093ea508ff65d7ce0b3e9921c5227b00823afb26/core/cpu-68080/decoder/ammx.md
+
+Toolchain baseline
+------------------
+
+ApolloDemo uses vasm for separate .s files. GCC -### -c with the project
+flags instead selects m68k-amigaos/bin/as --traditional-format -m68080
+-o FILE.o FILE.s. GCC -S emits #APP regions with add.l d1,d0, addq.l #3,d0
+and move.l d0,(a0) in the observed optimized probe. Ordinary -c produced
+HUNK_UNIT, .text HUNK_CODE, HUNK_EXT with _add defined and _other referenced
+at offset 0x18, plus .stab and .stabstr debug records. check.py holds names
+and paths constant to compare complete objects and executables at O0 and O2.
+
+The inspected Apple silicon installation reports GCC 6.5.0b 240104120137,
+C only, and as/ld 2.39.0.240104-120147. SHA-256 fingerprints of installed tools
+
+    gcc  9666ef37818cc590563d3f164a17f4c824f9a8b54e30f4312a95f073e1ed882c
+    as   689f5ad95bdcc3d0d4f40b3a9946f7001aaeb6b405d3335d3b6c620977a67c8c
+    ld   069673236330a90feff866428b34004224431799370c9adcc5c9496337365df8
+
+ApolloCrossDev 96bd2d8977670fc22787c208d732317d0167cb64 selects
+amiga-gcc-stable. At inspection its default-repos at 93a43626 points to
+gcc-stable (observed head 7fffe451) and binutils-gdb-stable. The installer
+lists 22 GCC patches including q4d, q7k, optimizer, reload, postincrement,
+DBRA and call fixes. See the exact list below. The local installation lacks
+a source tree and patch log, so individual applied patches and its exact GCC
+commit cannot be recovered from the banner. No compiler patches are applied
+by this build.
+
+https://github.com/WDrijver/ApolloCrossDev/blob/96bd2d8977670fc22787c208d732317d0167cb64/GCC-6.50-Dev-MacOS.sh#L73-L167
+https://github.com/WDrijver/amiga-gcc/blob/93a43626e2306fc9cec9eca585b94ed8a712e6b5/default-repos

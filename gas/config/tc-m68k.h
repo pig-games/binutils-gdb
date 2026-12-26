@@ -23,6 +23,12 @@
 
 #define TC_M68K 1
 
+#ifdef HAVE_OPFORGE
+#define TC_TRACK_INSERTED_QUOTE
+extern void input_scrub_inserted_quote (const char *);
+extern bool input_scrub_is_inserted_quote (const char *);
+#endif
+
 struct fix;
 
 #define TARGET_BYTES_BIG_ENDIAN 1

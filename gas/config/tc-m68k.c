@@ -28,6 +28,11 @@
 #include "opcode/m68k.h"
 #include "m68k-parse.h"
 
+#ifdef HAVE_OPFORGE
+#include <opforge.h>
+static void s_opforge (int);
+#endif
+
 #if defined (OBJ_ELF)
 #include "elf/m68k.h"
 
@@ -904,6 +909,9 @@ relax_typeS md_relax_table[] =
    Integer arg to pass to the function.  */
 const pseudo_typeS md_pseudo_table[] =
 {
+#ifdef HAVE_OPFORGE
+  {"opforge", s_opforge, 0},
+#endif
   {"data1", s_data1, 0},
   {"data2", s_data2, 0},
   {"bss", s_bss, 0},
@@ -4379,6 +4387,110 @@ init_regtable (void)
     insert_reg (init_table[i].name, init_table[i].number);
 }
 
+static void
+m68k_prepare_instruction (void)
+{
+  if (!selected_cpu && !selected_arch)
+    {
+      /* We've not selected an architecture yet.  Set the default
+	 now.  We do this lazily so that an initial .cpu or .arch directive
+	 can specify.  */
+      if (!m68k_set_cpu (TARGET_CPU, 1, 1))
+	as_bad (_("unrecognized default cpu `%s'"), TARGET_CPU);
+    }
+  if (!initialized)
+    m68k_init_arch ();
+}
+
+static void
+m68k_begin_instruction (void)
+{
+  /* If there is a current label, record that it marks an instruction.  */
+  if (current_label != NULL)
+    {
+      current_label->text = 1;
+      current_label = NULL;
+    }
+
+#ifdef OBJ_ELF
+  /* Tie dwarf2 debug info to the address at the start of the insn.  */
+  dwarf2_emit_insn (0);
+#endif
+}
+
+#ifdef HAVE_OPFORGE
+/* A single instruction.  Keep section layout, labels and fixups in GAS.  */
+static void
+s_opforge (int ignored ATTRIBUTE_UNUSED)
+{
+  char *source, *end;
+  int len;
+  opforge_asm_report *report;
+  opforge_fragment_view fragment;
+
+  SKIP_WHITESPACE ();
+  /* demand_copy_string also accepts a numeric prefix.  */
+  if (*input_line_pointer != '"')
+    {
+      as_bad (_("expected one quoted .opforge instruction"));
+      ignore_rest_of_line ();
+      return;
+    }
+  /* No escapes in this subset.  GAS otherwise silently strips unknown
+     backslashes and can synthesize a quote for a truncated input file.  */
+  end = input_line_pointer + 1;
+  while (*end && *end != '"' && *end != '\n' && *end != '\\')
+    ++end;
+  if (*end != '"' || input_scrub_is_inserted_quote (end))
+    {
+      as_bad (_("expected a closed, unescaped .opforge string"));
+      ignore_rest_of_line ();
+      return;
+    }
+  source = demand_copy_C_string (&len);
+  if (!source)
+    {
+      ignore_rest_of_line ();
+      return;
+    }
+  if (!is_it_end_of_statement () || *input_line_pointer == ';')
+    {
+      as_bad (_("unexpected text after .opforge instruction"));
+      ignore_rest_of_line ();
+      return;
+    }
+  demand_empty_rest_of_line ();
+
+  m68k_prepare_instruction ();
+  if (cpu_of_arch (current_architecture) != m68080)
+    {
+      as_bad (_(".opforge requires the 68080 target"));
+      return;
+    }
+
+  report = opforge_asm_encode_68080_instruction (source, len);
+  fragment = opforge_asm_report_fragment (report);
+  if (!report || opforge_asm_report_status (report) != OPFORGE_STATUS_OK
+      || fragment.state != OPFORGE_FRAGMENT_COMPLETE
+      || !fragment.data || !fragment.len)
+    {
+      const char *message = opforge_asm_report_message (report);
+      size_t column = opforge_diag_column_from_asm_report (report, 0);
+      if (message && column)
+        as_bad (_(".opforge at instruction column %lu: %s"),
+                (unsigned long) column, message);
+      else
+        as_bad (_(".opforge: %s"), message ? message : _("encoding failed"));
+    }
+  else
+    {
+      m68k_begin_instruction ();
+      memcpy (frag_more (fragment.len), fragment.data, fragment.len);
+    }
+  opforge_asm_report_free (report);
+}
+#endif
+
 void
 md_assemble (char *str)
 {
@@ -4390,16 +4502,7 @@ md_assemble (char *str)
   int shorts_this_frag;
   fixS *fixP;
 
-  if (!selected_cpu && !selected_arch)
-    {
-      /* We've not selected an architecture yet.  Set the default
-	 now.  We do this lazily so that an initial .cpu or .arch directive
-	 can specify.  */
-      if (!m68k_set_cpu (TARGET_CPU, 1, 1))
-	as_bad (_("unrecognized default cpu `%s'"), TARGET_CPU);
-    }
-  if (!initialized)
-    m68k_init_arch ();
+  m68k_prepare_instruction ();
 
   /* In MRI mode, the instruction and operands are separated by a
      space.  Anything following the operands is a comment.  The label
@@ -4454,17 +4557,7 @@ md_assemble (char *str)
       return;
     }
 
-  /* If there is a current label, record that it marks an instruction.  */
-  if (current_label != NULL)
-    {
-      current_label->text = 1;
-      current_label = NULL;
-    }
-
-#ifdef OBJ_ELF
-  /* Tie dwarf2 debug info to the address at the start of the insn.  */
-  dwarf2_emit_insn (0);
-#endif
+  m68k_begin_instruction ();
 
   if (the_ins.nfrag == 0)
     {
