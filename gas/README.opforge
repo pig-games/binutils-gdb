@@ -100,9 +100,39 @@ decoder lists the instruction as implemented. With the three low registers
 its words are FE00 1210. The installed disassembler does not decode that
 AMMX instruction, so the test inspects the bytes. The C probe pins existing
 D registers for this encoding check. It requires no vector allocation.
-The example program does not call the AMMX probe.
+The default main.c tests scalar instructions only.
 
 https://github.com/ApolloTeam-dev/ApolloKnowledgeBase/blob/093ea508ff65d7ce0b3e9921c5227b00823afb26/core/cpu-68080/decoder/ammx.md
+
+Hardware fixture
+----------------
+
+Use the same Bash variables, working directory and inline.o as above. Build
+a separate executable for an AMMX-capable Apollo 68080. Repeat the whole
+compile and link sequence with -O0 in place of -O2 to test both settings.
+
+    "$cc" $flags -B"$work/with/bin/" -c "$examples/ammx.c" -o ammx.o
+    "$cc" $flags -c "$examples/fixture.c" -o fixture.o
+    "$cc" $flags fixture.o inline.o ammx.o -o probe-ammx
+
+The fixture runs without arguments and writes output.bin in its working
+directory. Use a fresh directory or a trusted AmigaCtl build 9 probe job.
+For AmigaCtl, run python3 -B stage_fixture.py probe /absolute/path/to/probe-ammx
+from the AmigaCtl checkout. Submit its fixture digest via amiga_build under
+a trusted fixture grant. Match the job ID and digest on amiga_status and
+require a terminal success with rc 0. Retrieve the log and binary with
+amiga_result. Compare all 16 bytes with the following big-endian words.
+
+    00000020 00000021 03152739 00010001
+
+The first pair records the store and return value of add. The last pair
+records the low four byte lanes of two PADD.B calls, including wraparound
+without carry between lanes. The upper lanes are outside this C test.
+A result mismatch returns 10 and file errors return 20. The host regression
+suite verifies compilation and linking only. Record the board and core
+revision separately when available.
+
+https://github.com/ApolloTeam-dev/ApolloKnowledgeBase/blob/093ea508ff65d7ce0b3e9921c5227b00823afb26/core/cpu-68080/prm/ammx/padd.md
 
 Toolchain baseline
 ------------------

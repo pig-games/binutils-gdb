@@ -129,8 +129,12 @@ def compiler(prefix, disabled, enabled):
             print(f"PASS {driver.name} {level} substitution, complete debug object and executable")
         run(gcc, *flags, level, use, "-c", HERE / "ammx.c", "-o", "ammx.o")
         check(bytes.fromhex("fe00 1210") in Path("ammx.o").read_bytes(), "inline PADD.B")
-        run(gcc, *flags, level, "main.o", "inline.o", "ammx.o", "-o", "probe-ammx")
-        print(f"PASS {level} inline PADD.B encoding and link")
+        run(gcc, *flags, level, "-c", HERE / "fixture.c", "-o", "fixture.o")
+        run(gcc, *flags, level, "fixture.o", "inline.o", "ammx.o", "-o", "probe-ammx")
+        probe = Path("probe-ammx").read_bytes()
+        check(probe.startswith(bytes.fromhex("000003f3")) and bytes.fromhex("fe00 1210") in probe,
+              "expected PADD.B in linked Hunk fixture")
+        print(f"PASS {level} inline PADD.B encoding and hardware fixture link")
 
 
 if __name__ == "__main__":
