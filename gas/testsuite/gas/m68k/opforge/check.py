@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Compare whole Hunk files with the installed Apollo assembler, using a fresh cwd."""
+"""Check Apollo GAS with and without opForge, optionally against an installed SDK."""
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,12 +38,15 @@ def assemble(assembler, source, cpu="-m68080", fail=False):
     return data, messages
 
 
-def direct(stock, disabled, enabled, dump):
+def direct(disabled, enabled, prefix):
+    stock = prefix / "m68k-amigaos/bin/as" if prefix else disabled
     source = (HERE / "direct.s").read_bytes()
     ordinary = b".text\n.globl probe,after\nprobe:\n nop\n add.l d1,d0\n addq.l #3,d0\n move.l d0,(a0)\nafter:\n rts\n"
     original = assemble(stock, ordinary)
     check(bytes.fromhex("4e71 d081 5680 2080 4e75") in original[0], "reference bytes")
     for tool in (disabled, enabled):
+        if tool == stock:
+            continue
         check(assemble(tool, ordinary) == original, "ordinary GAS changed")
         check(assemble(tool, b'.ascii "unterminated') == assemble(stock, b'.ascii "unterminated'),
               "ordinary EOF recovery changed")
@@ -65,9 +69,16 @@ def direct(stock, disabled, enabled, dump):
                 check(f"unit.s:{line}: Warning: text label `{label}' aligned to odd boundary" in warnings, warnings)
         else:
             check(not warnings, warnings)
-        symbols = run(dump, "-t", "unit.o")
-        for offset, label in ((count, "before"), (count + 2, "after")):
-            check(re.search(rf"^{offset:08x}\s+.*\s{label}$", symbols, re.M), symbols)
+        # HUNK_EXT contains two EXT_DEF records with two-longword names.
+        # Check both offsets even on hosts without an Amiga objdump.
+        definitions = struct.pack(">II8sII8sIII", 0x3ef, 0x01000002, b"before", count,
+                                  0x01000002, b"after", count + 2, 0, 0x3f2)
+        check(actual[0].endswith(definitions), ("Hunk label offsets", actual[0].hex()))
+        if prefix:
+            dump = prefix / "bin/m68k-amigaos-objdump"
+            symbols = run(dump, "-t", "unit.o")
+            for offset, label in ((count, "before"), (count + 2, "after")):
+                check(re.search(rf"^{offset:08x}\s+.*\s{label}$", symbols, re.M), symbols)
     for body in (b'nop', b'1 "nop"', b'""', b'"nop" junk', b'"nop"; nop', b'"nop" "nop"',
                  b'"nop', b'"no\x00p"', b'"nop\\000"', b'"n\\op"', b'"nop\\n"', b'"nop\nnop"',
                  b'"nop; nop"', b'"badop d1"', b'".word 42"', b'"bra 4"', b'"bra _external"',
@@ -139,11 +150,11 @@ def compiler(prefix, disabled, enabled):
 
 if __name__ == "__main__":
     if len(sys.argv) != 4:
-        sys.exit("usage: check.py GCC_PREFIX DISABLED_DIR ENABLED_DIR")
-    prefix, plain, opt = map(lambda arg: Path(arg).resolve(), sys.argv[1:])
-    stock = prefix / "m68k-amigaos/bin/as"
-    dump = prefix / "bin/m68k-amigaos-objdump"
+        sys.exit("usage: check.py (GCC_PREFIX | --gas-only) DISABLED_DIR ENABLED_DIR")
+    disabled, enabled = (Path(arg).resolve() / "bin/as" for arg in sys.argv[2:])
+    prefix = None if sys.argv[1] == "--gas-only" else Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as work:
         os.chdir(work)
-        direct(stock, plain / "bin/as", opt / "bin/as", dump)
-        compiler(prefix, plain / "bin/as", opt / "bin/as")
+        direct(disabled, enabled, prefix)
+        if prefix:
+            compiler(prefix, disabled, enabled)

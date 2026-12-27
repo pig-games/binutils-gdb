@@ -10,19 +10,35 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at 6d8174799b3a9925c06da989a8a4701aa8eacd47. Use paths without spaces.
+worktree at f02ddd8abc4474326428360dece5a6afaa94224a. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
-to the locked dependencies. Tests use Python 3.9+ and Apollo GCC 6.50-Dev.
+to the locked dependencies. Tests use Python 3.9+. The full local suite
+also needs Apollo GCC 6.50-Dev.
 
 From the binutils root, choose two new output directories. For example,
 
     root=$PWD
     forge=/absolute/path/to/opForge
-    gccroot=$HOME/ApolloCrossDev/Compilers/GCC-6.50-Dev
     work=$(mktemp -d)
     gas/build-apollo-as.sh "$work/stock"
     gas/build-apollo-as.sh "$work/with" "$forge"
+    python3 gas/testsuite/gas/m68k/opforge/check.py --gas-only "$work/stock" "$work/with"
+
+The Apollo GAS workflow (.github/workflows/apollo-gas.yml) runs this
+comparison on Linux and macOS. It builds the disabled assembler first,
+then checks out the pinned opForge revision and builds the enabled one.
+The disabled assembler supplies the ordinary GAS reference. Tests compare
+complete Hunk objects and diagnostics and check instruction encodings,
+exported symbol offsets, odd-address warnings, branch relaxation, invalid
+inputs and rejection of .opforge in the disabled build.
+
+With the Apollo SDK installed, run the full suite from the same directory.
+It uses the SDK assembler as an independent reference, checks labels with
+objdump and builds and links the C probes at -O0 and -O2. Execution on
+the A6000 is a separate hardware check.
+
+    gccroot=$HOME/ApolloCrossDev/Compilers/GCC-6.50-Dev
     python3 gas/testsuite/gas/m68k/opforge/check.py "$gccroot" "$work/stock" "$work/with"
 
 The script builds all-gas out of tree. It never runs make install. Omitting

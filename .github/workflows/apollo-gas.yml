@@ -1,0 +1,55 @@
+name: Apollo GAS
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gas:
+    name: m68k-amigaos GAS (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Check out binutils
+        uses: actions/checkout@v4
+        with:
+          path: binutils
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex perl zlib1g-dev
+
+      - name: Build GAS without opForge
+        run: binutils/gas/build-apollo-as.sh "$RUNNER_TEMP/disabled"
+
+      - name: Check out the matching opForge C API
+        uses: actions/checkout@v4
+        with:
+          repository: pig-games/opForge
+          ref: f02ddd8abc4474326428360dece5a6afaa94224a
+          path: opforge
+          persist-credentials: false
+
+      - name: Build GAS with static libopforge
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          rustup toolchain install stable --profile minimal
+          RUSTUP_TOOLCHAIN=stable binutils/gas/build-apollo-as.sh "$RUNNER_TEMP/enabled" "$GITHUB_WORKSPACE/opforge"
+
+      - name: Compare Hunk objects, labels and diagnostics
+        run: |
+          python3 binutils/gas/testsuite/gas/m68k/opforge/check.py --gas-only \
+            "$RUNNER_TEMP/disabled" "$RUNNER_TEMP/enabled"
