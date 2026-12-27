@@ -134,6 +134,32 @@ revision separately when available.
 
 https://github.com/ApolloTeam-dev/ApolloKnowledgeBase/blob/093ea508ff65d7ce0b3e9921c5227b00823afb26/core/cpu-68080/prm/ammx/padd.md
 
+A6000 hardware results, 2026-12-27
+----------------------------------
+
+All four C probes ran on a physical Apollo A6000 and exited with code 0.
+Apollo GCC 6.5.0b compiled the C sources on macOS. GAS with opForge
+6d817479 encoded the inline instructions and the original Apollo linker
+produced the Hunk executables. The binutils checkout was at 089f9088.
+
+    C probe          GCC   AmigaCtl job      Returned words (big-endian)
+    Scalar           -O0   0000002500003e18  00000020 00000021
+    Scalar           -O2   0000002500003e1e  00000020 00000021
+    Scalar + AMMX    -O0   0000002500003e26  00000020 00000021 03152739 00010001
+    Scalar + AMMX    -O2   0000002500003e2c  00000020 00000021 03152739 00010001
+
+The scalar runs used a C harness that wrote the store and return values
+from inline.c to output.bin. Both stored 32 and returned 33. The combined
+runs used fixture.c and exercised PADD.B D0,D1,D2 twice. In the low 32 bits,
+01122334 plus 02030405 produced 03152739. FF00FFFE plus 01010103 produced
+00010001, confirming independent byte wraparound in the observed lanes.
+
+For each run the host matched the fixture BLAKE2s digest and job ID,
+checked the terminal status and compared the log and every output byte
+with the expected values. AmigaCtl server build 9 reported Exec 47.13.
+The scalar harness reported vampire.resource 45.3. The FPGA build was
+not recorded, so the results do not establish which core revision ran.
+
 Toolchain baseline
 ------------------
 
