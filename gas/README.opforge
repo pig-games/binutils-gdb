@@ -145,8 +145,8 @@ exit 0 and exactly 13 57 9B DF in output.bin.
 Both optimization levels passed in FS-UAE on an emulated 68040 using
 the same 68080 external.o. For this check append -m68040 after $flags
 on the caller compile and link lines only. The fully 68080-targeted
-caller can use instructions outside the emulator's ISA. The A6000 results
-below cover the earlier scalar and AMMX probes only.
+caller can use instructions outside the emulator's ISA. For the physical
+A6000 runs below, both translation units and the link used -m68080.
 
 AMMX encoding
 -------------
@@ -193,10 +193,10 @@ https://github.com/ApolloTeam-dev/ApolloKnowledgeBase/blob/093ea508ff65d7ce0b3e9
 A6000 hardware results, 2026-12-27
 ----------------------------------
 
-All four C probes ran on a physical Apollo A6000 and exited with code 0.
-Apollo GCC 6.5.0b compiled the C sources on macOS. GAS with opForge
-6d817479 encoded the inline instructions and the original Apollo linker
-produced the Hunk executables. The binutils checkout was at 089f9088.
+All six C probes ran on a physical Apollo A6000 and exited with code 0.
+Apollo GCC 6.5.0b compiled the C sources on macOS and the original Apollo
+linker produced the Hunk executables. The four scalar and AMMX runs used
+opForge 6d817479 and binutils 089f9088.
 
     C probe          GCC   AmigaCtl job      Returned words (big-endian)
     Scalar           -O0   0000002500003e18  00000020 00000021
@@ -209,6 +209,21 @@ from inline.c to output.bin. Both stored 32 and returned 33. The combined
 runs used fixture.c and exercised PADD.B D0,D1,D2 twice. In the low 32 bits,
 01122334 plus 02030405 produced 03152739. FF00FFFE plus 01010103 produced
 00010001, confirming independent byte wraparound in the observed lanes.
+
+The two external address probes used opForge ab95ba47 and binutils
+4beabed8. Each executable matched its ordinary Apollo GAS reference byte
+for byte. The RELOC32 offsets below are relative to the start of the
+external.o text section. The field begins two bytes into MOVE.L in both
+builds. At -O0 a two-byte stack adjustment precedes the instruction.
+
+    GCC   AmigaCtl job      RELOC32 _External   Exit   output.bin
+    -O0   000000280000000b  0x04                0      13 57 9B DF
+    -O2   0000002800000012  0x02                0      13 57 9B DF
+
+On the A6000, address() returned the address of External defined in
+external-main.c. Both probes checked pointer equality with &External
+before reading the variable. Both logged "address matched, value=13579bdf"
+and wrote the four bytes of the variable to output.bin.
 
 For each run the host matched the fixture BLAKE2s digest and job ID,
 checked the terminal status and compared the log and every output byte
