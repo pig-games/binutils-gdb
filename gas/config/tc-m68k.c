@@ -4419,6 +4419,39 @@ m68k_begin_instruction (void)
 }
 
 #ifdef HAVE_OPFORGE
+/* Only accept the supported field before touching GAS state.  The symbol
+   table owns its copy of the name after the report is released.  */
+static void
+m68k_emit_opforge_fragment (opforge_fragment_view fragment,
+                            opforge_fragment_fixup_view field)
+{
+  symbolS *symbol = NULL;
+  char *start;
+
+  if (fragment.state == OPFORGE_FRAGMENT_RELOCATABLE
+      && field.kind == OPFORGE_FIXUP_ABS32_BE
+      && field.symbol && *field.symbol && field.addend == 0
+      && field.offset == 2 && fragment.len == 6
+      && !memcmp (fragment.data + field.offset, "\0\0\0\0", 4))
+    symbol = symbol_find_or_make (field.symbol);
+  else if (fragment.state != OPFORGE_FRAGMENT_COMPLETE
+           || field.kind != OPFORGE_FIXUP_NONE)
+    {
+      as_bad (_("unsupported or inconsistent .opforge fixup"));
+      return;
+    }
+
+  m68k_begin_instruction ();
+  start = frag_more (fragment.len);
+  memcpy (start, fragment.data, fragment.len);
+
+  /* frag_more can switch frag_now.  Record a frag-relative location so
+     GAS can adjust it when relaxing earlier instructions.  */
+  if (symbol)
+    fix_new (frag_now, start - frag_now->fr_literal + field.offset, 4,
+             symbol, field.addend, 0, get_reloc_code (4, 0, pic_none), 0);
+}
+
 /* A single instruction.  Keep section layout, labels and fixups in GAS.  */
 static void
 s_opforge (int ignored ATTRIBUTE_UNUSED)
@@ -4427,6 +4460,7 @@ s_opforge (int ignored ATTRIBUTE_UNUSED)
   int len;
   opforge_asm_report *report;
   opforge_fragment_view fragment;
+  opforge_fragment_fixup_view field;
 
   SKIP_WHITESPACE ();
   /* demand_copy_string also accepts a numeric prefix.  */
@@ -4468,10 +4502,10 @@ s_opforge (int ignored ATTRIBUTE_UNUSED)
       return;
     }
 
-  report = opforge_asm_encode_68080_instruction (source, len);
+  report = opforge_asm_encode_68080_fragment (source, len);
   fragment = opforge_asm_report_fragment (report);
+  field = opforge_asm_report_fragment_fixup (report);
   if (!report || opforge_asm_report_status (report) != OPFORGE_STATUS_OK
-      || fragment.state != OPFORGE_FRAGMENT_COMPLETE
       || !fragment.data || !fragment.len)
     {
       const char *message = opforge_asm_report_message (report);
@@ -4483,10 +4517,7 @@ s_opforge (int ignored ATTRIBUTE_UNUSED)
         as_bad (_(".opforge: %s"), message ? message : _("encoding failed"));
     }
   else
-    {
-      m68k_begin_instruction ();
-      memcpy (frag_more (fragment.len), fragment.data, fragment.len);
-    }
+    m68k_emit_opforge_fragment (fragment, field);
   opforge_asm_report_free (report);
 }
 #endif

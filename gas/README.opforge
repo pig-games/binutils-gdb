@@ -10,7 +10,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at f02ddd8abc4474326428360dece5a6afaa94224a. Use paths without spaces.
+worktree at ab95ba47ff250ad5225d4d7838e30a591761101f. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -30,8 +30,8 @@ comparison on Linux and macOS. It builds the disabled assembler first,
 then checks out the pinned opForge revision and builds the enabled one.
 The disabled assembler supplies the ordinary GAS reference. Tests compare
 complete Hunk objects and diagnostics and check instruction encodings,
-exported symbol offsets, odd-address warnings, branch relaxation, invalid
-inputs and rejection of .opforge in the disabled build.
+exported symbol offsets, external relocations, odd-address warnings, branch
+relaxation, invalid inputs and rejection of .opforge in the disabled build.
 
 With the Apollo SDK installed, run the full suite from the same directory.
 It uses the SDK assembler as an independent reference, checks labels with
@@ -100,16 +100,56 @@ EOF, preserving GAS recovery for ordinary strings and nested inputs.
 Use nop, register or simple register-indirect move/add/sub, literal immediate
 moveq/addq/subq, or three-D-register padd.b/padd.w. Normal opForge size and
 operand checks apply. Generic immediates can be shortened by GAS. Use the
-explicit quick form when legal. The API rejects labels, directives, macros,
-absolute addresses, PC-relative expressions and symbolic references.
+explicit quick form when legal. The extension also accepts one symbolic
+long immediate, described below. Labels inside the quotes, directives,
+macros, numeric absolute addresses and PC-relative expressions are excluded.
 See documentation/libopforge-c-api.md in opForge for the exact API contract.
 
-Only a complete fragment reaches frag_more. Ordinary instructions and these
-fragments share CPU initialization and the pending-code-label and debug
-bookkeeping. GAS retains section position, alignment, relaxation, Hunk records
-and all relocation decisions. A future extension could map typed opForge
-fixups to GAS fixS records after validating width, offset, addend, symbol and
-PC bias. Larger blocks need a GCC length model and branch-range tests first.
+External symbol reference
+-------------------------
+
+    .opforge "move.l #_External,d0"
+
+Use a single ASCII identifier ([A-Za-z_][A-Za-z0-9_]*) and a D0-D7
+destination. The symbol retains its case. Register names, explicit addends,
+symbol differences, symbolic branches and other widths are unsupported.
+In GCC extended asm let the compiler supply the immediate and symbol spelling.
+
+    extern unsigned External;
+    unsigned value;
+    __asm__ volatile (".opforge \"move.l %1,%0\"" : "=d"(value) : "i"(&External) : "cc");
+
+The opForge VM supplies 203C 0000 0000 for D0 and a single big-endian
+absolute 32-bit fixup for _External at byte offset 2 with zero addend.
+The GAS backend checks this contract before emitting bytes, interns the
+name and creates a normal fixS at the field in the current frag. GAS owns
+the section, label and debug bookkeeping, branch relaxation, symbol binding
+and Hunk records. In external.s the preceding NOP moves the EXT_REF32 field
+to section offset 4. A definition in the same file can instead resolve
+through GAS. Larger blocks still need compiler length and branch-range tests.
+
+From the example build directory with the Bash variables above, build the
+two translation units separately. Only the reference to External requires
+the opForge-enabled assembler.
+
+    "$cc" $flags -B"$work/with/bin/" -c "$examples/external.c" -o external.o
+    "$cc" $flags -c "$examples/external-main.c" -o external-main.o
+    "$cc" $flags external-main.o external.o -o external-probe
+
+The full check.py suite compares the entire object and executable with
+ordinary Apollo GAS at -O0 and -O2 and checks that omitting the definition
+causes an undefined reference. Run the linked probe in a fresh directory.
+It compares the address with &External before dereferencing it. Expect
+exit 0 and exactly 13 57 9B DF in output.bin.
+
+Both optimization levels passed in FS-UAE on an emulated 68040 using
+the same 68080 external.o. For this check append -m68040 after $flags
+on the caller compile and link lines only. The fully 68080-targeted
+caller can use instructions outside the emulator's ISA. The A6000 results
+below cover the earlier scalar and AMMX probes only.
+
+AMMX encoding
+-------------
 
 The AMMX assembly and inline probes use PADD.B D0,D1,D2. The Core 12895
 decoder lists the instruction as implemented. With the three low registers
