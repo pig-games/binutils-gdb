@@ -107,6 +107,63 @@ def symbolic_memory(stock, enabled):
     print("PASS symbolic loads, stores, MOVEA and LEA with ABS32 fields")
 
 
+def pc_relative(stock, enabled):
+    def compare(layout, instruction):
+        ordinary = layout % instruction
+        source = layout % (b'.opforge "%s"' % instruction)
+        actual = assemble(enabled, source)
+        reference = assemble(stock, ordinary)
+        check(actual == reference, ("PC-relative layout", source))
+        check(assemble(enabled, ordinary) == reference, ("ordinary PC-relative changed", ordinary))
+        return actual[0]
+
+    forward = b".text\n.globl before,after\nbefore:\n %s\nafter:\n rts\ntarget: .long 1,2,3\n"
+    backward = b".text\ntarget: .long 1,2,3\n nop\n %s\n rts\n"
+    for instruction in (b"lea target(pc),a0", b"lea.l target-4(pc),a7",
+                        b"move.l 4+target(pc),d7", b"movea.l target+4(pc),a2",
+                        b"move.l -4+target(pc),a1"):
+        for layout in (forward, backward, forward.replace(b"target:", b" .space 33000\ntarget:"),
+                       backward.replace(b" nop", b" .space 33000")):
+            compare(layout, instruction)
+
+    # Growing a forward instruction moves its own target by four more bytes.
+    for size, expected in [(32765, "41fa 7fff"), (32766, "41fb 0170 0000 8004")]:
+        layout = b".text\n %s\n .space " + str(size).encode() + b"\ntarget: .long 1\n"
+        check(bytes.fromhex(expected) in compare(layout, b"lea target(pc),a0"), expected)
+    for expr, expected in [(b"target", "41fa 8000"), (b"target-1", "41fb 0170 ffff 7fff")]:
+        layout = b".text\ntarget:\n .space 32766\n %s\n rts\n"
+        check(bytes.fromhex(expected) in compare(layout, b"lea " + expr + b"(pc),a0"), expected)
+
+    # Widening the operand forces the preceding branch out of byte range.
+    compare(b".text\n bne after\n %s\n .space 122\nafter: nop\n .space 33000\ntarget: rts\n",
+            b"lea target(pc),a1")
+    compare(b".text\n .byte 1\nodd: %s\n .balign 4\ntarget: rts\n", b"move.l target(pc),d0")
+    # Check the final signed long limits, including the growth of the
+    # forward reference itself. One more byte must fail in either direction.
+    for layout, expr, field in [
+            (b".text\n %s\ntarget: rts\n", b"target+2147483641", "7fffffff"),
+            (b".text\ntarget: %s\n", b"target-2147483646", "80000000")]:
+        obj = compare(layout, b"lea " + expr + b"(pc),a0")
+        check(bytes.fromhex("41fb 0170 " + field) in obj, field)
+    for tail in (b"", b".data\ntarget: .long 0\n", b".bss\ntarget: .space 4\n",
+                 b".equ target,42\n", b".weak target\ntarget: rts\n",
+                 b".comm target,4\n", b".set target,external\n"):
+        error = assemble(enabled, b'.text\n .opforge "lea target(pc),a0"\n' + tail, fail=True)
+        check("unit.s:2:" in error and "same section" in error, error)
+    # Only .opforge imposes the same-section restriction. Ordinary GAS
+    # must still generate imports and inter-section relocations.
+    for tail in (b"", b".data\ntarget: .long 0\n"):
+        ordinary = b".text\n lea target(pc),a0\n" + tail
+        check(assemble(enabled, ordinary) == assemble(stock, ordinary), ordinary)
+    for layout in (b'.text\n .opforge "lea target+2147483642(pc),a0"\ntarget: rts\n',
+                   b'.text\ntarget: .opforge "lea target-2147483647(pc),a0"\n'):
+        check("out of range" in assemble(enabled, layout, fail=True), layout)
+    for body in (b"lea target.w(pc),a0", b"lea target(pc,d1),a0", b"move.l d1,target(pc)",
+                 b"lea target+another(pc),a1", b"move.l #target(pc),d0", b"lea 4(pc),a0"):
+        assemble(enabled, b'.text\n .opforge "' + body + b'"\ntarget: rts\n', fail=True)
+    print("PASS same-section PC-relative relaxation, signed ranges and rejection of imports")
+
+
 def direct(disabled, enabled, prefix):
     stock = prefix / "m68k-amigaos/bin/as" if prefix else disabled
     source = (HERE / "direct.s").read_bytes()
@@ -176,9 +233,10 @@ def direct(disabled, enabled, prefix):
     print("PASS direct instructions, labels, diagnostics, disabled build and AMMX")
     symbolic(stock, enabled, prefix)
     symbolic_memory(stock, enabled)
+    pc_relative(stock, enabled)
 
 
-def external_link(gcc, flags, level, use, fixture, symbol, entry):
+def probe_link(gcc, flags, level, use, fixture, symbol, entry=None):
     source = HERE / f"{fixture}.c"
     run(gcc, *flags, level, "-c", HERE / f"{fixture}-main.c", "-o", "external-main.o")
     patterns = {
@@ -187,6 +245,8 @@ def external_link(gcc, flags, level, use, fixture, symbol, entry):
         "memory": [r"move\.l 4\+_Table,d[0-7]", r"move\.l d[0-7],8\+_Table",
                    r"lea 4\+_Table,a[0-7]", r"movea\.l #8\+_Table,a[0-7]",
                    r"movea\.l _Pointer,a[0-7]"],
+        "pcrel": [r"lea 4\+_PcFar\(pc\),a[0-7]", r"movea\.l _PcPointer\(pc\),a[0-7]",
+                  r"move\.l 4\+_PcNear\(pc\),d[0-7]", r"move\.l 4\+_PcFar\(pc\),d[0-7]"],
     }
     run(gcc, *flags, level, use, "-S", source, "-o", "external.s")
     text = Path("external.s").read_text()
@@ -202,6 +262,9 @@ def external_link(gcc, flags, level, use, fixture, symbol, entry):
     actual = build(use)
     check(symbol.encode() in actual[0] and actual == reference,
           f"{fixture} object or executable mismatch at {level}")
+    if entry is None:
+        print(f"PASS {level} GCC {fixture}, same-section object and executable")
+        return
     missing = run(gcc, *flags, level, "-nostdlib", f"-Wl,-e,{entry}", "external.o",
                   "-o", "missing-definition", fail=True)
     check("undefined reference" in missing and symbol.lstrip("_") in missing, missing)
@@ -217,9 +280,10 @@ def compiler(prefix, disabled, enabled):
                                              ("libnix/include", "sys-include", "ndk-include")]
     use = "-B" + str(enabled.parent) + "/"
     for level in ("-O0", "-O2"):
-        external_link(gcc, flags, level, use, "external", "_External", "_address")
-        external_link(gcc, flags, level, use, "addends", "_Table", "_second")
-        external_link(gcc, flags, level, use, "memory", "_Table", "_load_element")
+        probe_link(gcc, flags, level, use, "external", "_External", "_address")
+        probe_link(gcc, flags, level, use, "addends", "_Table", "_second")
+        probe_link(gcc, flags, level, use, "memory", "_Table", "_load_element")
+        probe_link(gcc, flags, level, use, "pcrel", "_PcFar")
         run(gcc, *flags, level, "-c", HERE / "main.c", "-o", "main.o")
         for driver in (gcc, gxx):
             if driver == gxx and not driver.is_file():

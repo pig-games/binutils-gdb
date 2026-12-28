@@ -4419,6 +4419,10 @@ m68k_begin_instruction (void)
 }
 
 #ifdef HAVE_OPFORGE
+/* Machine-dependent m68k frags normally leave fr_var zero.  Mark just
+   these PCREL1632 operands for the stricter checks after layout.  */
+#define OPFORGE_LOCAL_PC 1
+
 /* Only accept the supported field before touching GAS state.  The symbol
    table owns its copy of the name after the report is released.  */
 static void
@@ -4427,6 +4431,27 @@ m68k_emit_opforge_fragment (opforge_fragment_view fragment,
 {
   symbolS *symbol = NULL;
   char *start;
+
+  if (fragment.state == OPFORGE_FRAGMENT_RELOCATABLE
+      && field.kind == OPFORGE_FIXUP_PC16_BE
+      && field.symbol && *field.symbol
+      && field.offset == 2 && fragment.len == 4
+      && (fragment.data[1] & 0x3f) == 0x3a
+      && fragment.data[2] == 0 && fragment.data[3] == 0)
+    {
+      symbol = symbol_find_or_make (field.symbol);
+      m68k_begin_instruction ();
+      /* Keep the opcode and variable tail together, as in md_assemble.
+         PCREL1632 starts in mode 7.3 and switches to 7.2 if short.
+         The ordinary converter supplies the extension and PC adjustment.  */
+      frag_grow (2 + FRAG_VAR_SIZE);
+      start = frag_more (2);
+      memcpy (start, fragment.data, 2);
+      start[1] |= 1;
+      frag_var (rs_machine_dependent, FRAG_VAR_SIZE, OPFORGE_LOCAL_PC,
+                TAB (PCREL1632, SZ_UNDEF), symbol, SEXT (field.addend), start);
+      return;
+    }
 
   if (fragment.state == OPFORGE_FRAGMENT_RELOCATABLE
       && field.kind == OPFORGE_FIXUP_ABS32_BE
@@ -4503,7 +4528,7 @@ s_opforge (int ignored ATTRIBUTE_UNUSED)
       return;
     }
 
-  report = opforge_asm_encode_68080_fragment (source, len);
+  report = opforge_asm_encode_68080_relaxable_fragment (source, len);
   fragment = opforge_asm_report_fragment (report);
   field = opforge_asm_report_fragment_fixup (report);
   if (!report || opforge_asm_report_status (report) != OPFORGE_STATUS_OK
@@ -5525,11 +5550,53 @@ md_convert_frag_1 (fragS *fragP)
     }
 }
 
+#ifdef HAVE_OPFORGE
+/* Forward labels and final widths are now known.  Check in wide arithmetic
+   before fixup_segment can clear fx_pcrel or truncate the value.  Both
+   forms use the PC immediately following the opcode, even when the long
+   displacement follows an extra extension word.  */
+static bool
+opforge_check_local_pc (fragS *frag, segT section)
+{
+  symbolS *symbol = frag->fr_symbol;
+  if (!S_IS_DEFINED (symbol) || S_GET_SEGMENT (symbol) != section
+      || !relaxable_symbol (symbol))
+    as_bad_where (frag->fr_file, frag->fr_line,
+                  _(".opforge PC-relative target '%s' must be defined in the same section"),
+                  S_GET_NAME (symbol));
+  else
+    {
+      int64_t disp = (int64_t) S_GET_VALUE (symbol) + frag->fr_offset
+                     - (int64_t) frag->fr_address - (int64_t) frag->fr_fix;
+      bool word = frag->fr_subtype == TAB (PCREL1632, SHORT);
+      if (disp >= (word ? INT16_MIN : INT32_MIN)
+          && disp <= (word ? INT16_MAX : INT32_MAX))
+        return true;
+      as_bad_where (frag->fr_file, frag->fr_line,
+                    _(".opforge PC-relative displacement to '%s' out of range"),
+                    S_GET_NAME (symbol));
+    }
+  return false;
+}
+#endif
+
 void
 md_convert_frag (bfd *abfd ATTRIBUTE_UNUSED,
 		 segT sec ATTRIBUTE_UNUSED,
 		 fragS *fragP)
 {
+#ifdef HAVE_OPFORGE
+  if (fragP->fr_var == OPFORGE_LOCAL_PC
+      && TABTYPE (fragP->fr_subtype) == PCREL1632
+      && !opforge_check_local_pc (fragP, sec))
+    {
+      /* Preserve the relaxed layout on error without creating a relocation.  */
+      int size = md_relax_table[fragP->fr_subtype].rlx_length;
+      memset (fragP->fr_literal + fragP->fr_fix, 0, size);
+      fragP->fr_fix += size;
+      return;
+    }
+#endif
   md_convert_frag_1 (fragP);
 }
 

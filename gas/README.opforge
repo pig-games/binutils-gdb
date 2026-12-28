@@ -10,7 +10,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at e5fe240c044e6cfed92fa9127f7a7a498f676d2c. Use paths without spaces.
+worktree at d447e615815c258a761884dd2404bf991b300cad. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -31,7 +31,7 @@ then checks out the pinned opForge revision and builds the enabled one.
 The disabled assembler supplies the ordinary GAS reference. Tests compare
 complete Hunk objects and diagnostics and check instruction encodings,
 exported symbol offsets, external relocations with signed byte offsets,
-odd-address warnings, branch relaxation, invalid inputs and rejection of
+odd-address warnings, branch and PC-relative relaxation, invalid inputs and rejection of
 .opforge in the disabled build.
 
 With the Apollo SDK installed, run the full suite from the same directory.
@@ -103,7 +103,8 @@ moveq/addq/subq, or three-D-register padd.b/padd.w. Normal opForge size and
 operand checks apply. Generic immediates can be shortened by GAS. Use the
 explicit quick form when legal. The extension also accepts one symbolic
 ABS32 operand in MOVE.L, MOVEA.L or LEA. Labels inside the quotes, directives,
-macros, numeric absolute addresses and PC-relative expressions are excluded.
+macros and numeric absolute addresses are excluded. Explicit PC-relative
+sources require a definition in the same section as described below.
 See documentation/libopforge-c-api.md in opForge for the exact API contract.
 
 External symbol reference
@@ -217,27 +218,51 @@ the second longword and stores it in the third slot. It verifies all
 three values before writing output.bin. Expect exit 0 and exactly
 11 22 33 44 55 66 77 88 AA 99 88 77.
 
-PC-relative boundary
---------------------
+Same-section PC-relative sources
+--------------------------------
 
-The current .opforge contract excludes PC-relative operands. To reproduce
-the layout issue with ordinary Apollo GAS, assemble this with -m68080 and
-inspect the object with m68k-amigaos-objdump -dr.
+Assemble with -m68080 and inspect with m68k-amigaos-objdump -dr.
 
     .text
     nop
-    lea _X(pc),a0
-    move.l _X(pc),d0
+    .opforge "lea _X(pc),a0"
+    .opforge "move.l _X+4(pc),d0"
+    .opforge "movea.l _Ptr(pc),a1"
     rts
-_X: .long 1
+_X: .long 1,2
+_Ptr: .long _X
 
-Both references occupy four bytes here. Insert .space 33000 before _X
-and both grow to eight bytes. Omit the definition instead and GAS emits
-RELRELOC32 for each eight-byte instruction. Forcing _X.w(pc) in the
-distant case silently truncated the displacement in the tested SDK.
-Future support needs a PC-relative fixup with an explicit PC base and
-either GAS relaxation or a checked fixed range after layout. An ABS32
-fixup cannot express this.
+The three instructions occupy four bytes each. Insert .space 33000
+before _X and all three grow to eight bytes. The same signed byte offsets
+and aliases as above apply. GCC can supply a memory symbol through "m",
+as in pcrel.c. This requires a known text-section object in the same
+assembly unit. A typical C global in .data needs the ABS32 forms instead.
+
+The opForge relaxable fragment API supplies a d16(PC) template, symbol
+and signed addend. GAS interns the symbol and uses its normal PCREL1632
+relaxation. Both forms measure the displacement from instruction start
+plus two. The long form has a 0170 extension before the displacement,
+so GAS adjusts the PC base by two relative to the field. After layout,
+GAS checks the signed 16-bit or 32-bit range before encoding the fixup.
+The host can resolve forward and backward references without an import.
+
+Undefined, weak, absolute and cross-section targets are rejected. The
+tested Apollo linker reported out-of-range text-to-data relocations yet
+returned success. Forced widths are also excluded. The stock assembler
+silently truncated a forced word displacement in the distant case. The
+same-section rule applies only to .opforge PC-relative sources. Ordinary
+GAS, ABS32 references, and GAS branches retain their existing behavior.
+Indexed sources, PC-relative stores and .opforge branches are unsupported.
+
+Build the probe twice, once at -O0 and once at -O2.
+
+    "$cc" $flags -B"$work/with/bin/" -c "$examples/pcrel.c" -o pcrel.o
+    "$cc" $flags -c "$examples/pcrel-main.c" -o pcrel-main.o
+    "$cc" $flags pcrel-main.o pcrel.o -o pcrel-probe
+
+Run in a fresh directory. The caller checks the distant address and a
+pointer loaded from nearby storage, then verifies a longword read from
+each distance. Expect exit 0 and 11 22 33 44 55 66 77 88 in output.bin.
 
 AMMX encoding
 -------------
@@ -374,6 +399,23 @@ objects and the executable. A second comparison enabled APOLLODEBUG and
 used inline stores and loads of ApolloMemoryFree at identical source lines
 in both variants. All files again matched. These were build and link
 checks only. Hardware execution covered the standalone probes.
+
+PC-relative results, 2026-12-29
+-------------------------------
+
+At -O0 and -O2, the complete debug objects and linked programs matched
+ordinary Apollo GAS byte for byte. The 68080 probe object exercised both
+word and long displacements. FS-UAE used a 68040 caller and link, with
+fresh guest start and completion markers at both levels. The physical
+A6000 (Exec 51.3) used -m68080 for both C files and the link.
+
+    Level   AmigaCtl job       Exit   output.bin (hex)
+    -O0     00000037000000ad     0    11 22 33 44 55 66 77 88
+    -O2     00000037000000b4     0    11 22 33 44 55 66 77 88
+
+The host verified both job IDs, fixture digests, exit status and downloaded
+artifact digests. All four runs returned zero, produced the bytes above and
+logged "PC-relative matched, values=11223344 55667788".
 
 Toolchain baseline
 ------------------
