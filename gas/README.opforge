@@ -10,7 +10,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at ab95ba47ff250ad5225d4d7838e30a591761101f. Use paths without spaces.
+worktree at 23db2e735b97a8c8e094af69d6702969e3fcdeb4. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -30,8 +30,9 @@ comparison on Linux and macOS. It builds the disabled assembler first,
 then checks out the pinned opForge revision and builds the enabled one.
 The disabled assembler supplies the ordinary GAS reference. Tests compare
 complete Hunk objects and diagnostics and check instruction encodings,
-exported symbol offsets, external relocations, odd-address warnings, branch
-relaxation, invalid inputs and rejection of .opforge in the disabled build.
+exported symbol offsets, external relocations with signed byte offsets,
+odd-address warnings, branch relaxation, invalid inputs and rejection of
+.opforge in the disabled build.
 
 With the Apollo SDK installed, run the full suite from the same directory.
 It uses the SDK assembler as an independent reference, checks labels with
@@ -111,8 +112,9 @@ External symbol reference
     .opforge "move.l #_External,d0"
 
 Use a single ASCII identifier ([A-Za-z_][A-Za-z0-9_]*) and a D0-D7
-destination. The symbol retains its case. Register names, explicit addends,
-symbol differences, symbolic branches and other widths are unsupported.
+destination. The symbol retains its case. One signed literal byte offset
+is allowed as described below. Register names, symbol differences,
+symbolic branches and other widths are unsupported.
 In GCC extended asm let the compiler supply the immediate and symbol spelling.
 
     extern unsigned External;
@@ -147,6 +149,38 @@ the same 68080 external.o. For this check append -m68040 after $flags
 on the caller compile and link lines only. The fully 68080-targeted
 caller can use instructions outside the emulator's ISA. For the physical
 A6000 runs below, both translation units and the link used -m68080.
+
+Signed relocation addends
+-------------------------
+
+    .opforge "move.l #_Table+4,d0"
+    .opforge "move.l #4+_Table,d0"
+    .opforge "move.l #_Table-4,d0"
+    .opforge "move.l #-4+_Table,d0"
+
+The first pair loads the address four bytes past Table. The second pair
+loads the address four bytes before it. The offset must fit in a signed
+32-bit integer. Chained arithmetic and constant minus symbol are rejected.
+The fragment supplies four zero bytes and a separate two's-complement
+addend. GAS sign-extends that addend into fix_new, resolves the symbol
+and writes the Hunk relocation. For an import the field holds 00000004
+or FFFFFFFC and EXT_REF32 still names _Table.
+
+The addends.c probe passes &Table[1] and (unsigned long)Table - sizeof
+Table[0] through GCC immediate constraints. At -O0 and -O2 Apollo GCC
+emits the constant-first forms. The second expression uses integer
+arithmetic to avoid forming a C pointer before the array. Build both
+translation units using the settings above and repeat at each level.
+
+    "$cc" $flags -B"$work/with/bin/" -c "$examples/addends.c" -o addends.o
+    "$cc" $flags -c "$examples/addends-main.c" -o addends-main.o
+    "$cc" $flags addends-main.o addends.o -o addends-probe
+
+The full suite compares each object and executable with ordinary Apollo
+GAS and requires a link failure if Table is undefined. To check execution,
+run addends-probe in a fresh directory. It verifies both addresses before
+reading the array, adding four back to the negative result first. Expect
+exit 0 and exactly 24 68 AC E0 13 57 9B DF in output.bin.
 
 AMMX encoding
 -------------

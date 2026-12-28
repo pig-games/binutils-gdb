@@ -41,25 +41,35 @@ def assemble(assembler, source, cpu="-m68080", fail=False):
 def symbolic(stock, enabled, prefix):
     source = (HERE / "external.s").read_bytes()
     ordinary = source.replace(b'.opforge "move.l #_External,d0"', b'move.l #_External,d0')
-    obj, warnings = assemble(stock, ordinary)
-    check(not warnings and assemble(enabled, source) == (obj, warnings), "external Hunk mismatch")
     # HUNK_EXT, EXT_REF32 with three name words, one reference at byte 4.
     record = struct.pack(">II12sII", 0x3ef, 0x81000003, b"_External", 1, 4)
-    check(bytes.fromhex("4e71 203c 00000000 4e75 0000") + record in obj, "expected EXT_REF32")
-    if prefix:
-        dump = run(prefix / "bin/m68k-amigaos-objdump", "-drt", "unit.o")
-        check(re.search(r"4: RELOC32\s+_External$", dump, re.M), dump)
+    for expr, addend in [(b"_External", 0), (b"_External+4", 4), (b"4+_External", 4),
+                         (b"_External-4", -4), (b"-4+_External", -4),
+                         (b"_External+2147483647", 2147483647),
+                         (b"_External-2147483648", -2147483648)]:
+        obj, warnings = assemble(stock, ordinary.replace(b"_External", expr))
+        actual = assemble(enabled, source.replace(b"_External", expr))
+        check(not warnings and actual == (obj, warnings), ("external Hunk mismatch", expr))
+        code = bytes.fromhex("4e71 203c") + struct.pack(">i", addend) + bytes.fromhex("4e75 0000")
+        check(code + record in obj, ("expected addend and EXT_REF32", expr))
+        if prefix:
+            dump = run(prefix / "bin/m68k-amigaos-objdump", "-drt", "unit.o")
+            check(re.search(r"4: RELOC32\s+_External$", dump, re.M), dump)
     # A widened branch shifts the field. GAS must also honor a symbol
     # later defined in a different section instead of forcing an import.
+    def variant(text, expr, head, tail):
+        body = text.replace(b"_External", expr)
+        return body.replace(b"probe:\n", b"probe:\n" + head) + tail
+
     for head, tail in [(b" bne after\n .space 150\n", b""),
                        (b" .byte 0\n", b""),
                        (b" move.l #_External,d1\n", b""),
                        (b"", b".data\n_External:\n .long 1\n")]:
-        def variant(text):
-            return text.replace(b"probe:\n", b"probe:\n" + head) + tail
-        check(assemble(enabled, variant(source)) == assemble(stock, variant(ordinary)),
-              "GAS did not adjust the symbol fixup")
-    print("PASS external ABS32, branch relaxation and section binding")
+        for expr in (b"_External", b"4+_External", b"_External-4"):
+            check(assemble(enabled, variant(source, expr, head, tail))
+                  == assemble(stock, variant(ordinary, expr, head, tail)),
+                  ("GAS did not adjust the symbol fixup", expr, head, tail))
+    print("PASS external ABS32, signed addends, branch relaxation and section binding")
 
 
 def direct(disabled, enabled, prefix):
@@ -106,13 +116,17 @@ def direct(disabled, enabled, prefix):
     for body in (b'nop', b'1 "nop"', b'""', b'"nop" junk', b'"nop"; nop', b'"nop" "nop"',
                  b'"nop', b'"no\x00p"', b'"nop\\000"', b'"n\\op"', b'"nop\\n"', b'"nop\nnop"',
                  b'"nop; nop"', b'"badop d1"', b'".word 42"', b'"bra 4"', b'"bra _external"',
-                 b'"move.l #_external+4,d0"', b'"move.w #_external,d0"', b'"move.l #_external,a0"',
+                 b'"move.l #4-_external,d0"', b'"move.w #_external,d0"', b'"move.l #_external,a0"',
+                 b'"move.l #_external+4+1,d0"', b'"move.l #_external+_other,d0"',
+                 b'"move.l #_external-2147483649,d0"', b'"move.l #4294967296+_external,d0"',
                  b'"move.l #_external-_other,d0"', b'"move.l _external,d0"', b'"move.l (pc),d0"', b'"addq.l #9,d0"'):
         assemble(enabled, b".text\n .opforge " + body + b"\n", fail=True)
     for body in (b'move.l #0,d0', b'add.l #1,d0', b'sub.l #1,d0'):
         assemble(enabled, b'.opforge "' + body + b'"\n', fail=True)
-    symbols = assemble(enabled, b'.text\n.opforge "move.l #_external+4,d0"\n', fail=True)
+    symbols = assemble(enabled, b'.text\n.opforge "move.l #_external+_other,d0"\n', fail=True)
     check("unit.s:2:" in symbols and "column 8" in symbols, symbols)
+    overflow = assemble(enabled, b'.text\n.opforge "move.l #_external+2147483648,d0"\n', fail=True)
+    check("column 19" in overflow and "signed 32-bit relocation addend" in overflow, overflow)
     for pad in (0, 32752, 32755, 65536):
         assemble(enabled, b"\n" * pad + b'.opforge "nop', fail=True)
     Path("child.s").write_text(' .opforge "nop"\n')
@@ -125,22 +139,28 @@ def direct(disabled, enabled, prefix):
     symbolic(stock, enabled, prefix)
 
 
-def external_link(gcc, flags, level, use):
-    run(gcc, *flags, level, "-c", HERE / "external-main.c", "-o", "external-main.o")
+def external_link(gcc, flags, level, use, fixture, symbol, entry):
+    source = HERE / f"{fixture}.c"
+    run(gcc, *flags, level, "-c", HERE / f"{fixture}-main.c", "-o", "external-main.o")
+    if fixture == "addends":
+        run(gcc, *flags, level, use, "-S", source, "-o", "addends.s")
+        text = Path("addends.s").read_text()
+        for offset in (4, -4):
+            check(re.search(rf'\.opforge "move\.l #{offset}\+_Table,d[0-7]"', text), text)
 
     def build(option):
-        run(gcc, *flags, level, option, "-c", HERE / "external.c", "-o", "external.o")
+        run(gcc, *flags, level, option, "-c", source, "-o", "external.o")
         run(gcc, *flags, level, "external-main.o", "external.o", "-o", "external-probe")
         return Path("external.o").read_bytes(), Path("external-probe").read_bytes()
 
     reference = build("-DGAS_REFERENCE")
     actual = build(use)
-    check(b"_External" in actual[0] and actual == reference,
-          f"external reference object or executable mismatch at {level}")
-    missing = run(gcc, *flags, level, "-nostdlib", "-Wl,-e,_address", "external.o",
+    check(symbol.encode() in actual[0] and actual == reference,
+          f"{fixture} object or executable mismatch at {level}")
+    missing = run(gcc, *flags, level, "-nostdlib", f"-Wl,-e,{entry}", "external.o",
                   "-o", "missing-definition", fail=True)
-    check("undefined reference" in missing and "External" in missing, missing)
-    print(f"PASS {level} GCC symbolic immediate, C definition and missing definition")
+    check("undefined reference" in missing and symbol.lstrip("_") in missing, missing)
+    print(f"PASS {level} GCC {fixture}, C definition and missing definition")
 
 
 def compiler(prefix, disabled, enabled):
@@ -152,7 +172,8 @@ def compiler(prefix, disabled, enabled):
                                              ("libnix/include", "sys-include", "ndk-include")]
     use = "-B" + str(enabled.parent) + "/"
     for level in ("-O0", "-O2"):
-        external_link(gcc, flags, level, use)
+        external_link(gcc, flags, level, use, "external", "_External", "_address")
+        external_link(gcc, flags, level, use, "addends", "_Table", "_second")
         run(gcc, *flags, level, "-c", HERE / "main.c", "-o", "main.o")
         for driver in (gcc, gxx):
             if driver == gxx and not driver.is_file():

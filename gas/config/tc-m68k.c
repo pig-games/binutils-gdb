@@ -4430,7 +4430,7 @@ m68k_emit_opforge_fragment (opforge_fragment_view fragment,
 
   if (fragment.state == OPFORGE_FRAGMENT_RELOCATABLE
       && field.kind == OPFORGE_FIXUP_ABS32_BE
-      && field.symbol && *field.symbol && field.addend == 0
+      && field.symbol && *field.symbol
       && field.offset == 2 && fragment.len == 6
       && !memcmp (fragment.data + field.offset, "\0\0\0\0", 4))
     symbol = symbol_find_or_make (field.symbol);
@@ -4446,10 +4446,11 @@ m68k_emit_opforge_fragment (opforge_fragment_view fragment,
   memcpy (start, fragment.data, fragment.len);
 
   /* frag_more can switch frag_now.  Record a frag-relative location so
-     GAS can adjust it when relaxing earlier instructions.  */
+     GAS can adjust it when relaxing earlier instructions.  The field is
+     still zero.  Pass the signed addend to GAS exactly once.  */
   if (symbol)
     fix_new (frag_now, start - frag_now->fr_literal + field.offset, 4,
-             symbol, field.addend, 0, get_reloc_code (4, 0, pic_none), 0);
+             symbol, SEXT (field.addend), 0, get_reloc_code (4, 0, pic_none), 0);
 }
 
 /* A single instruction.  Keep section layout, labels and fixups in GAS.  */
