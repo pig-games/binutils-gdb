@@ -10,7 +10,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at 23db2e735b97a8c8e094af69d6702969e3fcdeb4. Use paths without spaces.
+worktree at e5fe240c044e6cfed92fa9127f7a7a498f676d2c. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -102,7 +102,7 @@ Use nop, register or simple register-indirect move/add/sub, literal immediate
 moveq/addq/subq, or three-D-register padd.b/padd.w. Normal opForge size and
 operand checks apply. Generic immediates can be shortened by GAS. Use the
 explicit quick form when legal. The extension also accepts one symbolic
-long immediate, described below. Labels inside the quotes, directives,
+ABS32 operand in MOVE.L, MOVEA.L or LEA. Labels inside the quotes, directives,
 macros, numeric absolute addresses and PC-relative expressions are excluded.
 See documentation/libopforge-c-api.md in opForge for the exact API contract.
 
@@ -181,6 +181,63 @@ GAS and requires a link failure if Table is undefined. To check execution,
 run addends-probe in a fresh directory. It verifies both addresses before
 reading the array, adding four back to the negative result first. Expect
 exit 0 and exactly 24 68 AC E0 13 57 9B DF in output.bin.
+
+Symbolic memory and address registers
+-------------------------------------
+
+    .opforge "move.l 4+_Table,d0"
+    .opforge "move.l d0,8+_Table"
+    .opforge "lea 4+_Table,a0"
+    .opforge "movea.l #8+_Table,a0"
+    .opforge "movea.l _Pointer,a0"
+
+The first two instructions read and write longwords. LEA and immediate
+MOVEA.L compute addresses. The last MOVEA.L reads the pointer stored at
+_Pointer. The signed offsets above apply to all five forms. Use D0-D7
+for data and A0-A7 for addresses. MOVE.L to An and LEA.L are aliases.
+Every form occupies six bytes with one ABS32 field at offset 2. GAS still
+resolves names, including forward references and section-local definitions.
+
+Ordinary GAS can shorten a nearby read or LEA to PC-relative addressing.
+Use an explicit .l on the memory operand in the ordinary GAS reference
+to select the same fixed width. This also keeps GAS from deferring those
+fixups until relaxation, which can reorder Hunk references to one symbol.
+The .opforge forms use the plain symbol without that suffix.
+
+The memory.c fixture uses "m" and "=m" for reads and writes, "d" for data,
+"=a" for address results and "i" for a constant address. GCC substitutes
+the operands before GAS calls opForge. Build it like the addend probe.
+
+    "$cc" $flags -B"$work/with/bin/" -c "$examples/memory.c" -o memory.o
+    "$cc" $flags -c "$examples/memory-main.c" -o memory-main.o
+    "$cc" $flags memory-main.o memory.o -o memory-probe
+
+Run in a fresh directory. The caller checks all three addresses, inverts
+the second longword and stores it in the third slot. It verifies all
+three values before writing output.bin. Expect exit 0 and exactly
+11 22 33 44 55 66 77 88 AA 99 88 77.
+
+PC-relative boundary
+--------------------
+
+The current .opforge contract excludes PC-relative operands. To reproduce
+the layout issue with ordinary Apollo GAS, assemble this with -m68080 and
+inspect the object with m68k-amigaos-objdump -dr.
+
+    .text
+    nop
+    lea _X(pc),a0
+    move.l _X(pc),d0
+    rts
+_X: .long 1
+
+Both references occupy four bytes here. Insert .space 33000 before _X
+and both grow to eight bytes. Omit the definition instead and GAS emits
+RELRELOC32 for each eight-byte instruction. Forcing _X.w(pc) in the
+distant case silently truncated the displacement in the tested SDK.
+Future support needs a PC-relative fixup with an explicit PC base and
+either GAS relaxation or a checked fixed range after layout. An ABS32
+fixup cannot express this.
 
 AMMX encoding
 -------------
@@ -293,6 +350,30 @@ recorded. The host verified each job ID, fixture digest, terminal status
 and downloaded artifact digests. The table includes only runs with full
 captures. All four runs logged "offsets matched, values=2468ace0 13579bdf"
 and produced exactly the eight bytes shown above.
+
+Symbolic memory results, 2026-12-28
+-----------------------------------
+
+Using opForge e5fe240c and the GAS backend at 8a9c8f2f, the new memory
+fixtures matched the fixed-width Apollo GAS debug objects and executables
+byte for byte at -O0 and -O2. Omitting the definitions failed to link.
+FS-UAE emulated a 68040 with the same 68080 memory.o, a 68040 caller and
+a 68040 link. Both runs returned fresh start and completion markers.
+On the physical A6000 (Exec 51.3), both C files and the link used -m68080.
+
+    Level   AmigaCtl job       Exit   output.bin (hex)
+    -O0     000000330000002a     0    11 22 33 44 55 66 77 88 AA 99 88 77
+    -O2     0000003300000031     0    11 22 33 44 55 66 77 88 AA 99 88 77
+
+The host verified both fixture digests, job IDs, terminal status and
+downloaded artifact digests. All four runs returned zero, wrote the bytes
+above and logged "memory matched, values=11223344 55667788 aa998877".
+
+An isolated ApolloDemo build also matched the stock build across all six
+objects and the executable. A second comparison enabled APOLLODEBUG and
+used inline stores and loads of ApolloMemoryFree at identical source lines
+in both variants. All files again matched. These were build and link
+checks only. Hardware execution covered the standalone probes.
 
 Toolchain baseline
 ------------------

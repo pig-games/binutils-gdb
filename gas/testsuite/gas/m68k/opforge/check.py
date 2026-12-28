@@ -72,6 +72,41 @@ def symbolic(stock, enabled, prefix):
     print("PASS external ABS32, signed addends, branch relaxation and section binding")
 
 
+def symbolic_memory(stock, enabled):
+    template = b".text\n.globl before,after\nbefore:\n nop\n %s\nafter:\n rts\n"
+    record = struct.pack(">II12sII", 0x3ef, 0x81000003, b"_External", 1, 4)
+    for instruction, opcode, addend in [
+            (b"move.l _External,d0", 0x2039, 0),
+            (b"move.l 4+_External,d7", 0x2e39, 4),
+            (b"move.l d1,_External-4", 0x23c1, -4),
+            (b"move.l d7,8+_External", 0x23c7, 8),
+            (b"movea.l #_External,a0", 0x207c, 0),
+            (b"move.l #_External+4,a2", 0x247c, 4),
+            (b"movea.l _External,a3", 0x2679, 0),
+            (b"move.l _External,a4", 0x2879, 0),
+            (b"lea _External,a5", 0x4bf9, 0),
+            (b"lea.l _External,a6", 0x4df9, 0),
+            (b"lea -4+_External,a0", 0x41f9, -4)]:
+        ordinary = template % instruction
+        source = template % (b'.opforge "%s"' % instruction)
+        obj, warnings = assemble(enabled, source)
+        check(not warnings and (obj, warnings) == assemble(stock, ordinary), instruction)
+        code = struct.pack(">HHiHH", 0x4e71, opcode, addend, 0x4e75, 0)
+        check(code + record in obj, ("missing ABS32 memory field", instruction))
+        data = b".data\n .long 0\n_External:\n .long 1,2,3\n"
+        check(assemble(enabled, source + data) == assemble(stock, ordinary + data),
+              ("data section binding", instruction))
+
+    # GAS may shorten nearby loads and LEA to PC-relative addressing.
+    # Compare fixed-size fragments with an explicit absolute-long operand.
+    for instruction in (b"move.l local,d1", b"movea.l local,a2", b"lea local,a0"):
+        layout = b".text\n bne after\n %s\n .space 150\nafter:\n rts\nlocal:\n .long 0\n"
+        absolute = instruction.replace(b"local", b"local.l")
+        check(assemble(enabled, layout % (b'.opforge "%s"' % instruction))
+              == assemble(stock, layout % absolute), ("absolute local", instruction))
+    print("PASS symbolic loads, stores, MOVEA and LEA with ABS32 fields")
+
+
 def direct(disabled, enabled, prefix):
     stock = prefix / "m68k-amigaos/bin/as" if prefix else disabled
     source = (HERE / "direct.s").read_bytes()
@@ -116,10 +151,13 @@ def direct(disabled, enabled, prefix):
     for body in (b'nop', b'1 "nop"', b'""', b'"nop" junk', b'"nop"; nop', b'"nop" "nop"',
                  b'"nop', b'"no\x00p"', b'"nop\\000"', b'"n\\op"', b'"nop\\n"', b'"nop\nnop"',
                  b'"nop; nop"', b'"badop d1"', b'".word 42"', b'"bra 4"', b'"bra _external"',
-                 b'"move.l #4-_external,d0"', b'"move.w #_external,d0"', b'"move.l #_external,a0"',
+                 b'"move.l #4-_external,d0"', b'"move.w #_external,d0"', b'"movea.w #_external,a0"',
+                 b'"move.l _external,_other"', b'"move.l d0,#_external"', b'"move.l _external,(a0)"',
+                 b'"lea #_external,a0"', b'"lea _external,d0"', b'"movea.l _external,d1"',
+                 b'"move.l d0,_external+2147483648"', b'"lea _external(pc),a0"',
                  b'"move.l #_external+4+1,d0"', b'"move.l #_external+_other,d0"',
                  b'"move.l #_external-2147483649,d0"', b'"move.l #4294967296+_external,d0"',
-                 b'"move.l #_external-_other,d0"', b'"move.l _external,d0"', b'"move.l (pc),d0"', b'"addq.l #9,d0"'):
+                 b'"move.l #_external-_other,d0"', b'"move.w _external,d0"', b'"move.l (pc),d0"', b'"addq.l #9,d0"'):
         assemble(enabled, b".text\n .opforge " + body + b"\n", fail=True)
     for body in (b'move.l #0,d0', b'add.l #1,d0', b'sub.l #1,d0'):
         assemble(enabled, b'.opforge "' + body + b'"\n', fail=True)
@@ -137,16 +175,23 @@ def direct(disabled, enabled, prefix):
     check(not warnings and bytes.fromhex("fe00 1210 4e75") in ammx, "Core 12895 PADD.B")
     print("PASS direct instructions, labels, diagnostics, disabled build and AMMX")
     symbolic(stock, enabled, prefix)
+    symbolic_memory(stock, enabled)
 
 
 def external_link(gcc, flags, level, use, fixture, symbol, entry):
     source = HERE / f"{fixture}.c"
     run(gcc, *flags, level, "-c", HERE / f"{fixture}-main.c", "-o", "external-main.o")
-    if fixture == "addends":
-        run(gcc, *flags, level, use, "-S", source, "-o", "addends.s")
-        text = Path("addends.s").read_text()
-        for offset in (4, -4):
-            check(re.search(rf'\.opforge "move\.l #{offset}\+_Table,d[0-7]"', text), text)
+    patterns = {
+        "external": [r"move\.l #_External,d[0-7]"],
+        "addends": [r"move\.l #4\+_Table,d[0-7]", r"move\.l #-4\+_Table,d[0-7]"],
+        "memory": [r"move\.l 4\+_Table,d[0-7]", r"move\.l d[0-7],8\+_Table",
+                   r"lea 4\+_Table,a[0-7]", r"movea\.l #8\+_Table,a[0-7]",
+                   r"movea\.l _Pointer,a[0-7]"],
+    }
+    run(gcc, *flags, level, use, "-S", source, "-o", "external.s")
+    text = Path("external.s").read_text()
+    for pattern in patterns[fixture]:
+        check(re.search(r'\.opforge "' + pattern + '"', text), (pattern, text))
 
     def build(option):
         run(gcc, *flags, level, option, "-c", source, "-o", "external.o")
@@ -174,6 +219,7 @@ def compiler(prefix, disabled, enabled):
     for level in ("-O0", "-O2"):
         external_link(gcc, flags, level, use, "external", "_External", "_address")
         external_link(gcc, flags, level, use, "addends", "_Table", "_second")
+        external_link(gcc, flags, level, use, "memory", "_Table", "_load_element")
         run(gcc, *flags, level, "-c", HERE / "main.c", "-o", "main.o")
         for driver in (gcc, gxx):
             if driver == gxx and not driver.is_file():
