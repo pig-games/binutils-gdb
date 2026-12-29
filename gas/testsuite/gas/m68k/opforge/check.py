@@ -38,6 +38,54 @@ def assemble(assembler, source, cpu="-m68080", fail=False):
     return data, messages
 
 
+def fixed_addresses(stock, enabled):
+    # This GAS fork maps BNE to BNE.W. JNE lets GAS choose the width.
+    # Export both boundaries so padding cannot hide a length error.
+    def compare(instruction, pad=122, reference=None):
+        layout = (b".text\n.globl before,after\n jne done\nbefore:\n %%s\nafter:\n"
+                  b" .space %d\ndone: rts\n" % pad)
+        ordinary = layout % (reference or instruction)
+        expected = assemble(stock, ordinary)
+        actual = assemble(enabled, layout % (b'.opforge "%s"' % instruction))
+        check(not expected[1] and actual == expected, ("fixed address", instruction, pad))
+        check(assemble(enabled, ordinary) == expected, ("ordinary GAS changed", instruction))
+        return actual[0]
+
+    for instruction in (
+            b"rts", b"extb.l d2", b"exg d2,a3", b"and.l d0,d1", b"eor.l d2,d0",
+            b"or.w (a3),d4", b"not.l (a0)", b"cmp.l (a0),d7", b"lea (a0),a1",
+            b"move.l (a1)+,-(sp)", b"movea.l (a1)+,a0", b"move16 (a0)+,(a1)+",
+            b"cmpm.l (a0)+,(a1)+", b"addx.l -(a1),-(a2)", b"lsl.w (a1)+", b"tst.b -(a2)",
+            b"lea -12(sp),a3", b"move.l d0,4(a2)", b"addq.l #1,4(a3)", b"subq.l #2,-(a6)"):
+        compare(instruction)
+    check(bytes.fromhex("667c 4845") in compare(b"swap d5"), "byte branch")
+    # GAS otherwise shortens a zero displacement to plain indirection.
+    zero = compare(b"move.l 0(a4),d5", reference=b"move.l 0.w(a4),d5")
+    check(bytes.fromhex("667e 2a2c 0000") in zero, "explicit displacement word")
+    both = b"move.l 32767(a0),-32768(a7)"
+    check(bytes.fromhex("6600 0082 2f68 7fff 8000") in compare(both), "word branch")
+    check(bytes.fromhex("66ff 0000 8002 2f68 7fff 8000") in compare(both, 32760), "long branch")
+
+    # Apollo SDK vasm 2.0g -m68080 -m68881 (PSUBB spelling). Stock GAS
+    # lacks these extensions or uses different long multiply extension bits.
+    instructions = (b"psub.b d0,d1,d2", b"store d1,(a0)+", b"and.l a1,d0", b"or.w sp,d0",
+                    b"muls.l d1,d2", b"mulu.l d1,d2", b"clr.l a1")
+    body = b"".join(b' .opforge "%s"\n' % insn for insn in instructions)
+    obj, warnings = assemble(enabled, b".text\n" + body + b" rts\n")
+    code = bytes.fromhex("fe00 1212 fe18 1004 c089 804f 4c01 2802 4c01 2002 4289 4e75")
+    check(not warnings and code in obj, "Apollo fixed instruction encodings")
+
+    for instruction in (b"move.l 32768(a0),d1", b"move.l d1,-32769(sp)", b"move.l 4+2(a0),d1",
+                        b"move.l here(a0),d0", b"move.l d1,here-here(sp)", b"lea ($,a0),a1",
+                        b"move.l 4(a0,d0),d1", b"move.l (d0)+,d1", b"move.l -(a0)+,d1",
+                        b"move.l d0,4(a1)+", b"move.l (pc)+,d1", b"lea (a0)+,a1",
+                        b"addq.l #9,(a0)+", b"move.l #0,(a0)+", b"swap a0", b"rts d0",
+                        b"bne.s d0", b"dbra.l d0,d1", b"fbne.w d0"):
+        messages = assemble(enabled, b'.text\nhere: .opforge "%s"\n' % instruction, fail=True)
+        check("unit.s:2:" in messages, (instruction, messages))
+    print("PASS fixed register and memory forms, displacement limits and layout independence")
+
+
 def symbolic(stock, enabled, prefix):
     source = (HERE / "external.s").read_bytes()
     ordinary = source.replace(b'.opforge "move.l #_External,d0"', b'move.l #_External,d0')
@@ -62,6 +110,7 @@ def symbolic(stock, enabled, prefix):
         return body.replace(b"probe:\n", b"probe:\n" + head) + tail
 
     for head, tail in [(b" bne after\n .space 150\n", b""),
+                       (b" jne after\n .space 150\n", b""),
                        (b" .byte 0\n", b""),
                        (b" move.l #_External,d1\n", b""),
                        (b"", b".data\n_External:\n .long 1\n")]:
@@ -134,9 +183,11 @@ def pc_relative(stock, enabled):
         layout = b".text\ntarget:\n .space 32766\n %s\n rts\n"
         check(bytes.fromhex(expected) in compare(layout, b"lea " + expr + b"(pc),a0"), expected)
 
-    # Widening the operand forces the preceding branch out of byte range.
-    compare(b".text\n bne after\n %s\n .space 122\nafter: nop\n .space 33000\ntarget: rts\n",
-            b"lea target(pc),a1")
+    # With JNE, widening the operand forces the preceding branch out of byte range.
+    for branch in (b"bne", b"jne"):
+        layout = b".text\n " + branch + b" after\n %s\n .space 122\nafter: nop\n .space 33000\ntarget: rts\n"
+        obj = compare(layout, b"lea target(pc),a1")
+        check(bytes.fromhex("6600 0084 43fb 0170 0000 816a") in obj, ("branch and LEA", branch))
     compare(b".text\n .byte 1\nodd: %s\n .balign 4\ntarget: rts\n", b"move.l target(pc),d0")
     # Check the final signed long limits, including the growth of the
     # forward reference itself. One more byte must fail in either direction.
@@ -180,7 +231,7 @@ def direct(disabled, enabled, prefix):
     check("unknown pseudo-op" in assemble(disabled, source, fail=True), "disabled assembler")
     assemble(enabled, source, "-m68000", fail=True)
     assemble(enabled, b'.arch 68000\n .opforge "nop"\n', fail=True)
-    # Force GAS to widen its own forward branch around the fragment.
+    # Keep an ordinary fixed-width branch around the quoted fragment.
     branch = b".text\n bne after\n %s\n .space 150\n.globl after\nafter:\n rts\n"
     check(assemble(enabled, branch % b'.opforge "MoVeQ  #$2A, d0"')
           == assemble(stock, branch % b"moveq #42,d0"), "quoted text or branch relaxation")
@@ -231,6 +282,7 @@ def direct(disabled, enabled, prefix):
     ammx, warnings = assemble(enabled, (HERE / "ammx.s").read_bytes())
     check(not warnings and bytes.fromhex("fe00 1210 4e75") in ammx, "Core 12895 PADD.B")
     print("PASS direct instructions, labels, diagnostics, disabled build and AMMX")
+    fixed_addresses(stock, enabled)
     symbolic(stock, enabled, prefix)
     symbolic_memory(stock, enabled)
     pc_relative(stock, enabled)
@@ -240,6 +292,9 @@ def probe_link(gcc, flags, level, use, fixture, symbol, entry=None):
     source = HERE / f"{fixture}.c"
     run(gcc, *flags, level, "-c", HERE / f"{fixture}-main.c", "-o", "external-main.o")
     patterns = {
+        "fixed": [r"move\.l \(a[0-7]\)\+,d[0-7]", r"eor\.l d[0-7],d[0-7]",
+                  r"move\.l d[0-7],-\(a[0-7]\)", r"not\.l \(a[0-7]\)",
+                  r"move\.l 4\(a[0-7]\),d[0-7]", r"move\.l d[0-7],-4\(a[0-7]\)"],
         "external": [r"move\.l #_External,d[0-7]"],
         "addends": [r"move\.l #4\+_Table,d[0-7]", r"move\.l #-4\+_Table,d[0-7]"],
         "memory": [r"move\.l 4\+_Table,d[0-7]", r"move\.l d[0-7],8\+_Table",
@@ -263,7 +318,7 @@ def probe_link(gcc, flags, level, use, fixture, symbol, entry=None):
     check(symbol.encode() in actual[0] and actual == reference,
           f"{fixture} object or executable mismatch at {level}")
     if entry is None:
-        print(f"PASS {level} GCC {fixture}, same-section object and executable")
+        print(f"PASS {level} GCC {fixture}, complete debug object and executable")
         return
     missing = run(gcc, *flags, level, "-nostdlib", f"-Wl,-e,{entry}", "external.o",
                   "-o", "missing-definition", fail=True)
@@ -280,6 +335,7 @@ def compiler(prefix, disabled, enabled):
                                              ("libnix/include", "sys-include", "ndk-include")]
     use = "-B" + str(enabled.parent) + "/"
     for level in ("-O0", "-O2"):
+        probe_link(gcc, flags, level, use, "fixed", "_transform")
         probe_link(gcc, flags, level, use, "external", "_External", "_address")
         probe_link(gcc, flags, level, use, "addends", "_Table", "_second")
         probe_link(gcc, flags, level, use, "memory", "_Table", "_load_element")

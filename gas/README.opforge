@@ -10,7 +10,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at d447e615815c258a761884dd2404bf991b300cad. Use paths without spaces.
+worktree at 9964fcdda097812c12c0c7488d5a344339ad1219. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -98,14 +98,54 @@ The handler rejects backslashes before GAS can normalize them. An optional
 scrubber marker distinguishes a real closing quote from a synthetic one at
 EOF, preserving GAS recovery for ordinary strings and nested inputs.
 
-Use nop, register or simple register-indirect move/add/sub, literal immediate
-moveq/addq/subq, or three-D-register padd.b/padd.w. Normal opForge size and
-operand checks apply. Generic immediates can be shortened by GAS. Use the
-explicit quick form when legal. The extension also accepts one symbolic
-ABS32 operand in MOVE.L, MOVEA.L or LEA. Labels inside the quotes, directives,
-macros and numeric absolute addresses are excluded. Explicit PC-relative
-sources require a definition in the same section as described below.
+The 68080 package checks the mnemonic, size and operand combination.
+For fixed instructions use no operands, D0-D7, A0-A7, SP, (An), (An)+,
+-(An) or a signed literal displacement from An or SP (-32768 to 32767).
+Use moveq, addq or subq for literal immediates. Other immediate forms can
+be shortened by GAS. Indexed addressing, arithmetic in displacements,
+numeric absolute addresses and branches inside .opforge are excluded.
+The extension also accepts one symbolic ABS32 operand in MOVE.L, MOVEA.L
+or LEA. Explicit PC-relative sources require a definition in the same
+section as described below. Keep all labels and directives outside the quotes.
 See documentation/libopforge-c-api.md in opForge for the exact API contract.
+
+Fixed addressing
+----------------
+
+    .opforge "move.l (a0)+,d0"
+    .opforge "eor.l d1,d0"
+    .opforge "move.l d0,-(a1)"
+    .opforge "not.l (a1)"
+    .opforge "move.l 4(a0),d1"
+    .opforge "move.l d1,-4(a1)"
+
+Each line produces one complete instruction with no relocation. GAS keeps
+track of pending code labels and relaxes surrounding branches. The package
+retains the displacement word in 0(a0). Use (a0) for the short encoding
+or 0.w(a0) in an ordinary GAS reference for the word encoding.
+
+Use the ordinary GAS spelling jne when GAS should choose a byte, word or
+long displacement. In this fork bne is an alias for bne.w. In a standalone
+test with "bne done", ".space 32766" and "done: rts", the SDK assembler
+emitted 6600 8000 without a diagnostic, wrapping the forward displacement.
+Both local builds reproduced it. With jne all three emitted 66FF 0000 8002
+for the intended target. check.py verifies all three branch widths
+around fixed fragments. Branches themselves stay outside .opforge.
+
+fixed.c uses "+a" for each updated pointer, "=d" and "+d" for the data
+register, and "cc" and "memory" clobbers where appropriate. From the
+example build directory, repeat these commands at -O0 and -O2.
+
+    "$cc" $flags -B"$work/with/bin/" -c "$examples/fixed.c" -o fixed.o
+    "$cc" $flags -c "$examples/fixed-main.c" -o fixed-main.o
+    "$cc" $flags fixed-main.o fixed.o -o fixed-probe
+
+The program reads the first input longword and advances to the second.
+It XORs the value with 00FF00FF, stores it with predecrement and complements
+it in memory. A displacement of +4 then reads the third input longword and
+-4 writes it just before the complemented value. The caller checks both
+values, the returned pointer and the two guards. Expect exit code 0 and
+55 66 77 88 EE 22 CC 44 in output.bin.
 
 External symbol reference
 -------------------------
@@ -416,6 +456,30 @@ A6000 (Exec 51.3) used -m68080 for both C files and the link.
 The host verified both job IDs, fixture digests, exit status and downloaded
 artifact digests. All four runs returned zero, produced the bytes above and
 logged "PC-relative matched, values=11223344 55667788".
+
+Fixed addressing results, 2026-12-29
+-------------------------------------
+
+The fixed C probe matched the complete debug object and executable from
+ordinary Apollo GAS at both optimization levels. The same 68080 fixed.o
+ran with a 68040 caller and link under FS-UAE and a 68080 caller and link
+on the physical A6000 (Exec 51.3).
+
+    Level   AmigaCtl job       Exit   output.bin (hex)
+    -O0     000000360000000d     0    55 66 77 88 EE 22 CC 44
+    -O2     0000003600000014     0    55 66 77 88 EE 22 CC 44
+
+The host verified fresh guest start and completion markers in FS-UAE and
+checked both AmigaCtl job IDs, fixture digests and downloaded artifact
+digests. All four runs returned zero and logged
+"fixed matched, values=55667788 ee22cc44".
+
+The assembly tests separately check encodings for extensions missing from
+stock GAS and the different extension bits used by MULS.L and MULU.L.
+Those bytes matched the SDK's patched vasm 2.0g with -m68080 -m68881.
+The hardware probe covers the six instructions shown in Fixed addressing.
+An unmodified ApolloDemo build also matched all six stock objects and the
+linked program byte for byte.
 
 Toolchain baseline
 ------------------
