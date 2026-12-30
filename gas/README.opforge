@@ -10,7 +10,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at e6174bd1954496d1921a35f482fcc2da39bdffd2. Use paths without spaces.
+worktree at f0bc74b7013d18667c1a713cb6f094d4d877bb9c. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -31,8 +31,9 @@ then checks out the pinned opForge revision and builds the enabled one.
 The disabled assembler supplies the ordinary GAS reference. Tests compare
 complete Hunk objects and diagnostics and check instruction encodings,
 exported symbol offsets, absolute relocations before and after extension
-words, signed addends, odd-address warnings, branch and PC-relative
-relaxation, invalid inputs and rejection of .opforge in the disabled build.
+words, signed addends, odd-address warnings, integer branches at all three
+widths, cascading relaxation, signed range limits, invalid inputs and
+rejection of .opforge in the disabled build.
 
 With the Apollo SDK installed, run the full suite from the same directory.
 It uses the SDK assembler as an independent reference, checks labels with
@@ -103,11 +104,12 @@ For fixed instructions use no operands, D0-D7, A0-A7, SP, (An), (An)+,
 -(An) or a signed literal displacement from An or SP (-32768 to 32767).
 Use moveq, addq or subq for literal immediates. Other immediate forms can
 be shortened by GAS. Indexed addressing, arithmetic in displacements,
-numeric absolute addresses and branches inside .opforge are excluded.
+and numeric absolute addresses are excluded.
 The extension also accepts one bare symbol or symbolic immediate source
 when the package supplies exactly one absolute 32-bit field. Explicit
-PC-relative operands require a definition in the same section as described
-below. Keep all labels and directives outside the quotes.
+PC-relative operands and integer branches require a definition in the
+same section as described below. Keep label definitions and directives
+outside the quotes.
 See documentation/libopforge-c-api.md in opForge for the exact API contract.
 
 Fixed addressing
@@ -131,7 +133,7 @@ test with "bne done", ".space 32766" and "done: rts", the SDK assembler
 emitted 6600 8000 without a diagnostic, wrapping the forward displacement.
 Both local builds reproduced it. With jne all three emitted 66FF 0000 8002
 for the intended target. check.py verifies all three branch widths
-around fixed fragments. Branches themselves stay outside .opforge.
+around fixed fragments. The integer branches below use the same relaxation.
 
 fixed.c uses "+a" for each updated pointer, "=d" and "+d" for the data
 register, and "cc" and "memory" clobbers where appropriate. From the
@@ -155,7 +157,7 @@ External symbol reference
 
 Use a single ASCII identifier ([A-Za-z_][A-Za-z0-9_]*). The symbol
 retains its case. One signed literal byte offset is allowed as described
-below. Register names, symbol differences, symbolic branches, narrow
+below. Register names, symbol differences, external branches, narrow
 symbolic immediates and multiple references are unsupported.
 In GCC extended asm let the compiler supply the immediate and symbol spelling.
 
@@ -279,7 +281,7 @@ The same contract covers other package forms such as CMP.L, AND.W, BTST,
 PEA, JSR and JMP with a symbolic absolute address. A byte or word memory
 access still uses a long address. A MOVEM mask may be a single register
 or one register range. No instruction can request a second relocation,
-even to the same symbol. Use ordinary GAS for branches.
+even to the same symbol. Use ordinary GAS for external branches.
 
 The absolute.c probe uses one compiler-selected MOVEM register. With -O2,
 GCC can reuse a base register for repeated memory operands. The probe
@@ -339,10 +341,10 @@ Undefined, weak, absolute and cross-section targets are rejected. The
 tested Apollo linker reported out-of-range text-to-data relocations yet
 returned success. Forced widths are also excluded. The stock assembler
 silently truncated a forced word displacement in the distant case. The
-same-section rule applies only to .opforge PC-relative operands. Ordinary
-GAS, ABS32 references, and GAS branches retain their existing behavior.
-Indexed sources, two symbolic fields, PC-relative destinations in a
-two-operand instruction and .opforge branches are unsupported.
+same-section rule applies to .opforge PC-relative operands and branches.
+Ordinary GAS and ABS32 references retain their existing behavior.
+Indexed sources, two symbolic fields and PC-relative destinations in a
+two-operand instruction are unsupported.
 
 Build the probe twice, once at -O0 and once at -O2.
 
@@ -369,6 +371,54 @@ and 20(a0). Both assemblers produced identical code but the original
 probe failed its data check under FS-UAE. The current probe checks both
 ends of the buffer, all six results and the sum. Expect exit 0 and the
 28 bytes listed under PC-relative extension results.
+
+Integer branches
+----------------
+
+    .text
+    moveq #3,d0
+.Lloop:
+    subq.l #1,d0
+    .opforge "bne .Lloop"
+    .opforge "bsr helper"
+    .opforge "bra done"
+helper:
+    addq.l #1,d0
+    rts
+done:
+    rts
+
+Use unsuffixed BRA, BSR, BHI, BLS, BCC, BCS, BNE, BEQ, BVC, BVS, BPL,
+BMI, BGE, BLT, BGT or BLE. BHS and BLO are aliases for BCC and BCS.
+Targets accept the same signed addends as ABS32. A branch can also use
+a case-sensitive .L name followed by one or more ASCII letters, digits
+or underscores, including GCC's .L2. The target must be defined in the
+same section and cannot be weak. Explicit widths, numeric addresses,
+1f/1b local labels, DBcc and floating-point branches remain unsupported.
+
+The opForge package supplies an unresolved word template (for BNE,
+66 00 00 00). OPFORGE_FIXUP_BRANCH_BE gives its target, signed addend
+and offset 2. GAS interns the symbol and feeds the opcode to BRANCHBWL,
+as it does for jra, jbsr and jcc-family instructions. It measures from
+the end of the opcode word, including for a short branch. The final
+displacement must fit a signed byte, word or long. Byte values 0 and
+-1 introduce longer forms, so GAS widens both during relaxation.
+Ordinary GAS retains its original behavior, including the diagnostic
+for a reserved -1 byte in a jne. No external Hunk relocation is needed.
+
+Use GCC asm goto to declare every outgoing C label. Keep the condition
+test and the branch in the same statement, as in branches.c. GCC replaces
+%l[zero] with a label before GAS receives the string. The C probe places
+BSR in a separate assembly routine with a controlled stack and register
+contract. It also checks a signed +2 addend by skipping a guard instruction.
+Compile and link it at both -O0 and -O2 with the flags above.
+
+    "$cc" $flags -B"$work/with/bin/" -c "$examples/branches.c" -o branches.o
+    "$cc" $flags -c "$examples/branches-main.c" -o branches-main.o
+    "$cc" $flags branches-main.o branches.o -o branches-probe
+
+Run in a fresh directory. Expect exit 0, "branches matched, calls=8" and
+11 22 33 44 55 66 77 88 00 00 00 08 in output.bin.
 
 AMMX encoding
 -------------
@@ -590,6 +640,25 @@ ADD.L. The board owner identified the A6000 as running the latest Apollo
 core at test time, with 128-bit-only AMMX and new FPU instructions.
 AmigaCtl reported FPGA without a core build number. This integer probe
 does not qualify AMMX, the FPU or other core revisions.
+
+Integer branch results, 2026-12-30
+----------------------------------
+
+At -O0 and -O2 the branches.c debug objects and linked executables
+matched stock Apollo GAS using the corresponding j forms byte for byte.
+Both C files and the link targeted the 68080 on the physical A6000
+(Exec 51.3). The tests covered both paths through GCC asm goto, a
+backward byte BNE, a word BRA and a long BSR to .Lfar+2 followed by RTS.
+
+    Level   AmigaCtl job       Exit   Result words
+    -O0     000000370000042f     0    11223344 55667788 00000008
+    -O2     0000003700000436     0    11223344 55667788 00000008
+
+Both runs logged "branches matched, calls=8" and wrote the 12 bytes
+above to output.bin. The host checked the job IDs, fixture digests,
+exit codes and digests of the returned log and output. AmigaCtl
+reported FPGA without a core build number. The checks cover integer
+branches only.
 
 Toolchain baseline
 ------------------

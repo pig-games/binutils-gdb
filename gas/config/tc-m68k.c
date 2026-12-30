@@ -4419,10 +4419,6 @@ m68k_begin_instruction (void)
 }
 
 #ifdef HAVE_OPFORGE
-/* Machine-dependent m68k frags normally leave fr_var zero.  Mark just
-   these PCREL1632 operands for the stricter checks after layout.  */
-#define OPFORGE_LOCAL_PC 1
-
 /* Check the field and the entire placeholder before touching GAS state.
    The 68k family has already validated the surrounding extension words.  */
 static bool
@@ -4441,6 +4437,10 @@ opforge_valid_fragment (opforge_fragment_view fragment,
 
   if (field.kind == OPFORGE_FIXUP_ABS32_BE)
     width = 4;
+  else if (field.kind == OPFORGE_FIXUP_BRANCH_BE)
+    return (field.offset == 2 && fragment.len == 4
+            && (fragment.data[0] & 0xf0) == 0x60
+            && !memcmp (fragment.data + 1, "\0\0\0", 3));
   else if (field.kind == OPFORGE_FIXUP_PC16_BE
            && (fragment.data[1] & 0x3f) == 0x3a
            && fragment.len <= SIZE_MAX - FRAG_VAR_SIZE)
@@ -4469,21 +4469,25 @@ m68k_emit_opforge_fragment (opforge_fragment_view fragment,
     symbol = symbol_find_or_make (field.symbol);
 
   m68k_begin_instruction ();
-  if (field.kind == OPFORGE_FIXUP_PC16_BE)
+  if (field.kind == OPFORGE_FIXUP_PC16_BE
+      || field.kind == OPFORGE_FIXUP_BRANCH_BE)
     {
+      bool branch = field.kind == OPFORGE_FIXUP_BRANCH_BE;
       size_t prefix = field.offset;
       size_t tail = fragment.len - prefix - 2;
 
-      /* Keep the opcode and any fixed prefix together with the variable
-         field.  PCREL1632 uses the end of this prefix as its PC base.
-         Start in mode 7.3.  The ordinary converter selects 7.2 if short
-         and supplies the extra extension and PC adjustment if long.  */
+      /* Both forms use the end of the fixed prefix as the PC base.
+         Keep the opcode beside the variable field.  BRANCHBWL may
+         place a byte in the opcode itself.  PCREL1632 starts in mode
+         7.3 and the ordinary converter selects 7.2 if short.  */
       frag_grow (prefix + FRAG_VAR_SIZE);
       start = frag_more (prefix);
       memcpy (start, fragment.data, prefix);
-      start[1] |= 1;
+      if (!branch)
+        start[1] |= 1;
       frag_var (rs_machine_dependent, FRAG_VAR_SIZE, OPFORGE_LOCAL_PC,
-                TAB (PCREL1632, SZ_UNDEF), symbol, SEXT (field.addend), start);
+                TAB (branch ? BRANCHBWL : PCREL1632, SZ_UNDEF),
+                symbol, SEXT (field.addend), start);
       /* A destination extension follows the relaxed field in the next frag.  */
       if (tail)
         memcpy (frag_more (tail), fragment.data + prefix + 2, tail);
@@ -5575,9 +5579,9 @@ md_convert_frag_1 (fragS *fragP)
 
 #ifdef HAVE_OPFORGE
 /* Forward labels and final widths are now known.  Check in wide arithmetic
-   before fixup_segment can clear fx_pcrel or truncate the value.  Both
-   forms use the start of the variable field after the fixed prefix,
-   even when the long displacement follows an extra extension word.  */
+   before fixup_segment can clear fx_pcrel or truncate the value.  The
+   PC stays at the end of the fixed prefix even for a byte branch or
+   a long effective address with an extra extension word.  */
 static bool
 opforge_check_local_pc (fragS *frag, segT section)
 {
@@ -5591,9 +5595,14 @@ opforge_check_local_pc (fragS *frag, segT section)
     {
       int64_t disp = (int64_t) S_GET_VALUE (symbol) + frag->fr_offset
                      - (int64_t) frag->fr_address - (int64_t) frag->fr_fix;
-      bool word = frag->fr_subtype == TAB (PCREL1632, SHORT);
-      if (disp >= (word ? INT16_MIN : INT32_MIN)
-          && disp <= (word ? INT16_MAX : INT32_MAX))
+      const relax_typeS *state = &md_relax_table[frag->fr_subtype];
+      /* Use the same signed limits as the relaxer.  Its terminal long
+         states have no reach bounds, so check the 32-bit limit here.  */
+      if (disp >= INT32_MIN && disp <= INT32_MAX
+          && (!state->rlx_more
+              || (disp >= state->rlx_backward && disp <= state->rlx_forward))
+          && (frag->fr_subtype != TAB (BRANCHBWL, BYTE)
+              || !M68K_RESERVED_BRANCH_BYTE (frag, disp)))
         return true;
       as_bad_where (frag->fr_file, frag->fr_line,
                     _(".opforge PC-relative displacement to '%s' out of range"),
@@ -5610,7 +5619,8 @@ md_convert_frag (bfd *abfd ATTRIBUTE_UNUSED,
 {
 #ifdef HAVE_OPFORGE
   if (fragP->fr_var == OPFORGE_LOCAL_PC
-      && TABTYPE (fragP->fr_subtype) == PCREL1632
+      && (TABTYPE (fragP->fr_subtype) == BRANCHBWL
+          || TABTYPE (fragP->fr_subtype) == PCREL1632)
       && !opforge_check_local_pc (fragP, sec))
     {
       /* Preserve the relaxed layout on error without creating a relocation.  */

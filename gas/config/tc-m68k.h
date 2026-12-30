@@ -128,12 +128,22 @@ extern struct relax_type md_relax_table[];
 #define TC_FIX_TYPE char
 #define TC_INIT_FIX_DATA(p)
 
-/* We can't do a byte jump to the next instruction, so in that case
-   force word mode by faking AIM.  */
+/* A zero byte introduces a word displacement.  The 68080 also reserves
+   -1 for a long displacement.  Widen that case only for .opforge branches.
+   Ordinary m68k machine-dependent frags leave fr_var zero.  */
+#ifdef HAVE_OPFORGE
+#define OPFORGE_LOCAL_PC 1
+#define M68K_RESERVED_BRANCH_BYTE(frag, aim) \
+  ((aim) == 0 || ((aim) == -1 && (frag)->fr_var == OPFORGE_LOCAL_PC))
+#else
+#define M68K_RESERVED_BRANCH_BYTE(frag, aim) ((aim) == 0)
+#endif
+
 #define md_prepare_relax_scan(fragP, address, aim, this_state, this_type) \
   do									  \
     {								 	  \
-      if (aim == 0 && this_type->rlx_forward == 127)			  \
+      if (this_type->rlx_forward == 127					  \
+	  && M68K_RESERVED_BRANCH_BYTE (fragP, aim))			  \
         aim = 128;							  \
     }									  \
   while (0)

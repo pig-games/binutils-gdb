@@ -335,6 +335,95 @@ def pc_extensions(compare, enabled):
     print("PASS PC-relative masks, trailing words and exact 16/32-bit limits")
 
 
+def integer_branches(stock, enabled):
+    # Compare complete objects (including exported offsets and relocations)
+    # and diagnostics. Also check the first code bytes independently.
+    def compare(layout, *pairs):
+        ordinary = layout % tuple(ref for _, ref in pairs)
+        quoted = layout % tuple(b'.opforge "%s"' % insn for insn, _ in pairs)
+        expected = assemble(stock, ordinary)
+        check(assemble(enabled, ordinary) == expected, ("ordinary branch changed", ordinary))
+        actual = assemble(enabled, quoted)
+        check(actual == expected, ("branch object or diagnostic", quoted))
+        obj, messages = actual
+        start = obj.index(struct.pack(">I", 0x3e9)) + 8  # HUNK_CODE, size
+        return obj[start:], messages
+
+    # The j forms select BRANCHBWL. Unsuffixed GAS b forms default to word.
+    names = b"bra bsr bhi bls bcc bcs bne beq bvc bvs bpl bmi bge blt bgt ble".split()
+    references = b"jra jbsr jhi jls jcc jcs jne jeq jvc jvs jpl jmi jge jlt jgt jle".split()
+    forms = list(zip(names, references, range(0x60, 0x70)))
+    forms += [(b"bhs", b"jcc", 0x64), (b"blo", b"jcs", 0x65)]
+    for op, ref, opcode in forms:
+        for pad, field in [(2, "02"), (150, "00 0098"), (33000, "ff 0000 80ec")]:
+            # A fill-only frag can look empty to the next-label check.
+            filler = b" nop\n" + (b" .space %d\n" % (pad - 2) if pad > 2 else b"")
+            layout = b".text\n.globl before,after\nbefore: %s\n" + filler + b".L2:\nafter: rts\n"
+            code, warnings = compare(layout, (op + b" .L2", ref + b" .L2"))
+            check(not warnings and code.startswith(bytes([opcode]) + bytes.fromhex(field)), (op, pad))
+
+    # Keep a backward anchor fixed while changing the signed displacement.
+    # Byte 00 and ff signal extensions. Ordinary JNE diagnoses -1, so use
+    # a real word instruction as the reference for that reserved byte.
+    here = b".text\nhere: %s\n rts\n"
+    for disp, encoded in [(-2147483648, "ff 80000000"), (-32769, "ff ffff7fff"),
+                          (-32768, "00 8000"), (-129, "00 ff7f"), (-128, "80"),
+                          (-2, "fe"), (-1, "00 ffff"), (0, "00 0000"), (1, "01"),
+                          (127, "7f"), (128, "00 0080"), (32767, "00 7fff"),
+                          (32768, "ff 00008000")]:
+        target = b"here%+d" % (disp + 2)
+        ref = b"bne.w " if disp == -1 else b"jne "
+        code, _ = compare(here, (b"bne " + target, ref + target))
+        check(code.startswith(bytes.fromhex("66 " + encoded + " 4e75")), (disp, code[:8]))
+    reserved = here % b"jne here+1"
+    check(assemble(stock, reserved, fail=True) == assemble(enabled, reserved, fail=True),
+          "ordinary reserved-byte diagnostic changed")
+
+    forward = b".text\n %s\nnext: rts\n"
+    for expr, encoded in [(b"next", "6000 0002"), (b"next+2147483643", "60ff 7fffffff")]:
+        code, _ = compare(forward, (b"bra " + expr, b"jra " + expr))
+        check(code.startswith(bytes.fromhex(encoded + " 4e75")), expr)
+    for layout, expr in [(forward, b"next+2147483644"), (here, b"here-2147483647")]:
+        error = assemble(enabled, layout % (b'.opforge "bra %s"' % expr), fail=True)
+        check("unit.s:2:" in error and "out of range" in error, error)
+
+    # Growing the inner branch to long pushes the outer branch past +127.
+    # Keep an ordinary branch, a PC operand and a Hunk import in the mix.
+    layout = (b".text\n.globl before,after\nbefore: %s\n %s\n .space 124\n"
+              b"after: jne before\n %s\n %s\n .space 33000\nfar: rts\n")
+    code, _ = compare(layout, (b"bne after", b"jne after"), (b"bsr far", b"jbsr far"),
+                      (b"lea far(pc),a0", b"lea far(pc),a0"),
+                      (b"move.l #_External-4,d0", b"move.l #_External-4,d0"))
+    check(code.startswith(bytes.fromhex("6600 0084 61ff")), "cascading branch growth")
+    # The BSR growing from 2 to 6 bytes changes the outer reach from -5
+    # to the reserved -1. Widening the BNE moves its own target again.
+    layout = b".text\n %s\n %s\nafter: nop\n .space 33000\nfar: rts\n"
+    code, _ = compare(layout, (b"bne after-7", b"bne.w after-7"), (b"bsr far", b"jbsr far"))
+    check(code.startswith(bytes.fromhex("6600 0001 61ff")), "reserved byte after growth")
+    # Local labels retain the dot and case even alongside similar names.
+    compare(b".text\n.L1: nop\n_L1: nop\n %s\n %s\n %s\n.Lcase: nop\n.LCase: rts\n",
+            (b"bgt -2+.L1", b"jgt -2+.L1"), (b"blo _L1", b"jcs _L1"),
+            (b"bHs 4+.LCase", b"jcc 4+.LCase"))
+    _, warnings = compare(b".text\n.byte 0\nodd: %s\nafter: nop\n.balign 2\nfar: rts\n",
+                          (b"beq far", b"jeq far"))
+    check("unit.s:3: Warning:" in warnings and "unit.s:4: Warning:" in warnings, warnings)
+
+    for tail in (b"", b".data\ntarget: .long 1\n", b".bss\ntarget: .space 4\n",
+                 b".weak target\ntarget: rts\n", b".equ target,42\n", b".comm target,4\n",
+                 b".set target,external\n"):
+        error = assemble(enabled, b'.text\n .opforge "bsr target"\n' + tail, fail=True)
+        check("unit.s:2:" in error and "same section" in error, error)
+    for tail in (b"", b".data\ntarget: .long 1\n"):
+        ordinary = b".text\n jbsr target\n" + tail
+        check(assemble(enabled, ordinary) == assemble(stock, ordinary), ordinary)
+    for insn in (b"bra.s t", b"bra.b t", b"bsr.w t", b"bne.l t", b"dbra d0,t", b"fbne t",
+                 b"bra #t", b"bra t(pc)", b"bra t-t", b"bra .L1+2+4", b"bra 1b", b"bra $",
+                 b"bra .L1-2147483649", b"bra .L1+2147483648", b"bra .L1 junk"):
+        error = assemble(enabled, b'.text\n .opforge "%s"\n.L1:\nt: rts\n' % insn, fail=True)
+        check("unit.s:2:" in error and "same section" not in error, error)
+    print("PASS integer branches, reserved bytes, cascading relaxation and signed limits")
+
+
 def direct(disabled, enabled, prefix):
     stock = prefix / "m68k-amigaos/bin/as" if prefix else disabled
     source = (HERE / "direct.s").read_bytes()
@@ -410,12 +499,15 @@ def direct(disabled, enabled, prefix):
     symbolic(stock, enabled, prefix)
     absolute_fields(stock, enabled)
     pc_relative(stock, enabled)
+    integer_branches(stock, enabled)
 
 
 def probe_link(gcc, flags, level, use, fixture, symbol, entry=None):
     source = HERE / f"{fixture}.c"
     run(gcc, *flags, level, "-c", HERE / f"{fixture}-main.c", "-o", "external-main.o")
     patterns = {
+        "branches": [r"beq \.L[0-9]+", r"bra \.L[0-9]+", r"bne \.Lcount",
+                     r"bsr \.Lfar\+2", r"bra \.Lreturn"],
         "fixed": [r"move\.l \(a[0-7]\)\+,d[0-7]", r"eor\.l d[0-7],d[0-7]",
                   r"move\.l d[0-7],-\(a[0-7]\)", r"not\.l \(a[0-7]\)",
                   r"move\.l 4\(a[0-7]\),d[0-7]", r"move\.l d[0-7],-4\(a[0-7]\)"],
@@ -471,6 +563,7 @@ def compiler(prefix, disabled, enabled):
         probe_link(gcc, flags, level, use, "absolute", "_Cells", "_transfer")
         probe_link(gcc, flags, level, use, "pcrel", "_PcFar")
         probe_link(gcc, flags, level, use, "pcext", "_ExtFar")
+        probe_link(gcc, flags, level, use, "branches", "_branch_calls")
         run(gcc, *flags, level, "-c", HERE / "main.c", "-o", "main.o")
         for driver in (gcc, gxx):
             if driver == gxx and not driver.is_file():
