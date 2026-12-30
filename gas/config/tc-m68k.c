@@ -4453,10 +4453,14 @@ m68k_emit_opforge_fragment (opforge_fragment_view fragment,
       return;
     }
 
+  /* The field can follow other extension words or precede more of them.
+     Check its extent before doing pointer arithmetic, even on 32-bit hosts.  */
   if (fragment.state == OPFORGE_FRAGMENT_RELOCATABLE
       && field.kind == OPFORGE_FIXUP_ABS32_BE
       && field.symbol && *field.symbol
-      && field.offset == 2 && fragment.len == 6
+      && fragment.len >= 6 && (fragment.len & 1) == 0
+      && field.offset >= 2 && (field.offset & 1) == 0
+      && field.offset <= fragment.len - 4
       && !memcmp (fragment.data + field.offset, "\0\0\0\0", 4))
     symbol = symbol_find_or_make (field.symbol);
   else if (fragment.state != OPFORGE_FRAGMENT_COMPLETE

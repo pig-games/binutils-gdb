@@ -10,7 +10,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at 9964fcdda097812c12c0c7488d5a344339ad1219. Use paths without spaces.
+worktree at b8f7ef76b7fe2d1b6d82645032f73b8e266783de. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -30,9 +30,9 @@ comparison on Linux and macOS. It builds the disabled assembler first,
 then checks out the pinned opForge revision and builds the enabled one.
 The disabled assembler supplies the ordinary GAS reference. Tests compare
 complete Hunk objects and diagnostics and check instruction encodings,
-exported symbol offsets, external relocations with signed byte offsets,
-odd-address warnings, branch and PC-relative relaxation, invalid inputs and rejection of
-.opforge in the disabled build.
+exported symbol offsets, absolute relocations before and after extension
+words, signed addends, odd-address warnings, branch and PC-relative
+relaxation, invalid inputs and rejection of .opforge in the disabled build.
 
 With the Apollo SDK installed, run the full suite from the same directory.
 It uses the SDK assembler as an independent reference, checks labels with
@@ -104,8 +104,9 @@ For fixed instructions use no operands, D0-D7, A0-A7, SP, (An), (An)+,
 Use moveq, addq or subq for literal immediates. Other immediate forms can
 be shortened by GAS. Indexed addressing, arithmetic in displacements,
 numeric absolute addresses and branches inside .opforge are excluded.
-The extension also accepts one symbolic ABS32 operand in MOVE.L, MOVEA.L
-or LEA. Explicit PC-relative sources require a definition in the same
+The extension also accepts one bare symbol or symbolic immediate source
+when the package supplies exactly one absolute 32-bit field. Explicit
+PC-relative sources require a definition in the same
 section as described below. Keep all labels and directives outside the quotes.
 See documentation/libopforge-c-api.md in opForge for the exact API contract.
 
@@ -152,10 +153,10 @@ External symbol reference
 
     .opforge "move.l #_External,d0"
 
-Use a single ASCII identifier ([A-Za-z_][A-Za-z0-9_]*) and a D0-D7
-destination. The symbol retains its case. One signed literal byte offset
-is allowed as described below. Register names, symbol differences,
-symbolic branches and other widths are unsupported.
+Use a single ASCII identifier ([A-Za-z_][A-Za-z0-9_]*). The symbol
+retains its case. One signed literal byte offset is allowed as described
+below. Register names, symbol differences, symbolic branches, narrow
+symbolic immediates and multiple references are unsupported.
 In GCC extended asm let the compiler supply the immediate and symbol spelling.
 
     extern unsigned External;
@@ -236,7 +237,7 @@ The first two instructions read and write longwords. LEA and immediate
 MOVEA.L compute addresses. The last MOVEA.L reads the pointer stored at
 _Pointer. The signed offsets above apply to all five forms. Use D0-D7
 for data and A0-A7 for addresses. MOVE.L to An and LEA.L are aliases.
-Every form occupies six bytes with one ABS32 field at offset 2. GAS still
+These five examples occupy six bytes each with one ABS32 field at offset 2. GAS
 resolves names, including forward references and section-local definitions.
 
 Ordinary GAS can shorten a nearby read or LEA to PC-relative addressing.
@@ -257,6 +258,41 @@ Run in a fresh directory. The caller checks all three addresses, inverts
 the second longword and stores it in the third slot. It verifies all
 three values before writing output.bin. Expect exit 0 and exactly
 11 22 33 44 55 66 77 88 AA 99 88 77.
+
+Absolute fields and extension words
+-----------------------------------
+
+    .opforge "move.l 4(a0),4+_Cells"
+    .opforge "move.l 8+_Cells,8(a0)"
+    .opforge "movem.l 4+_Cells,d0-d1"
+    .opforge "add.l 8+_Cells,d0"
+
+The displacement in the first MOVE precedes the address. In the second
+it follows the address. MOVEM places its register mask before the address.
+The four ABS32 fields therefore start at instruction-relative offsets
+4, 2, 4 and 2. The package supplies these offsets. GAS checks that the
+field is word-aligned, in bounds and zero, copies the entire instruction
+and records one fixup relative to the current frag. A preceding branch
+can change size without invalidating the relocation.
+
+The same contract covers other package forms such as CMP.L, AND.W, BTST,
+PEA, JSR and JMP with a symbolic absolute address. A byte or word memory
+access still uses a long address. A MOVEM mask may be a single register
+or one register range. No instruction can request a second relocation,
+even to the same symbol. Use ordinary GAS for branches.
+
+The absolute.c probe uses one compiler-selected MOVEM register. With -O2,
+GCC can reuse a base register for repeated memory operands. The probe
+uses %c with an "i" address constant to keep the symbol in the instruction
+and separate "m" and "=m" operands to describe the actual memory effects.
+
+    "$cc" $flags -B"$work/with/bin/" -c "$examples/absolute.c" -o absolute.o
+    "$cc" $flags -c "$examples/absolute-main.c" -o absolute-main.o
+    "$cc" $flags absolute-main.o absolute.o -o absolute-probe
+
+Run in a fresh directory. The caller checks both copies, the sum of the
+two values and the untouched neighbors. Expect exit 0 and exactly
+11 22 33 44 55 66 77 88 66 88 AA CC in output.bin.
 
 Same-section PC-relative sources
 --------------------------------
@@ -480,6 +516,25 @@ Those bytes matched the SDK's patched vasm 2.0g with -m68080 -m68881.
 The hardware probe covers the six instructions shown in Fixed addressing.
 An unmodified ApolloDemo build also matched all six stock objects and the
 linked program byte for byte.
+
+Absolute field results, 2026-12-29
+----------------------------------
+
+At -O0 and -O2, absolute.c produced the same debug object and executable
+as ordinary Apollo GAS with explicit absolute-long reads. Linking without
+the definition of Cells failed as expected. FS-UAE ran the 68080 object
+with a 68040 caller and link, with fresh start and completion markers.
+The physical A6000 (Exec 51.3) used -m68080 for both files and the link.
+
+    Level   AmigaCtl job       Exit   output.bin (hex)
+    -O0     0000003600000052     0    11 22 33 44 55 66 77 88 66 88 AA CC
+    -O2     0000003600000059     0    11 22 33 44 55 66 77 88 66 88 AA CC
+
+The host verified both job IDs, fixture digests, terminal status and
+downloaded artifact digests. All four runs returned zero and logged
+"absolute matched, values=11223344 55667788 6688aacc". Hardware execution
+covered the two MOVEs, MOVEM and ADD.L in the probe. The other instruction
+families were checked by comparing Hunk objects.
 
 Toolchain baseline
 ------------------
