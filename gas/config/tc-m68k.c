@@ -31,6 +31,8 @@
 #ifdef HAVE_OPFORGE
 #include <opforge.h>
 static void s_opforge (int);
+static bool flag_opforge;
+static bool flag_opforge_gas_fallback;
 #endif
 
 #if defined (OBJ_ELF)
@@ -144,6 +146,9 @@ struct m68k_incant
     short m_opnum;
     short m_codenum;
     int m_arch;
+#ifdef HAVE_OPFORGE
+    unsigned long m_match;
+#endif
     struct m68k_incant *m_next;
   };
 
@@ -1432,28 +1437,14 @@ tc_gen_reloc (asection *section ATTRIBUTE_UNUSED, fixS *fixp)
    m68k_ip_begin() will crash.  */
 static htab_t op_hash;
 
-/* Assemble an m68k instruction.  */
-
-static void
-m68k_ip (char *instring)
+/* Look up the mnemonic and restore the original input before returning.
+   The same table holds instructions and dotless Motorola pseudo-ops.  */
+static const struct m68k_incant *
+m68k_lookup_opcode (char *instring, char **args)
 {
-  char *p;
-  struct m68k_op *opP;
   const struct m68k_incant *opcode;
-  const char *s;
-  int tmpreg = 0, baseo = 0, outro = 0, nextword;
-  char *pdot, *pdotmove;
-  enum m68k_size siz1, siz2;
+  char *p, *pdot, *pdotmove;
   char c;
-  int losing;
-  int opsfound;
-  struct m68k_op operands_backup[6];
-  LITTLENUM_TYPE words[6];
-  LITTLENUM_TYPE *wordp;
-  unsigned long ok_arch = 0;
-
-  if (*instring == ' ')
-    instring++;			/* Skip leading whitespace.  */
 
   /* Scan up to end of operation-code, which MUST end in end-of-string
      or exactly 1 space.  */
@@ -1466,11 +1457,9 @@ m68k_ip (char *instring)
 	pdot = p;
     }
 
+  *args = p;
   if (p == instring)
-    {
-      the_ins.error = _("No operator");
-      return;
-    }
+    return NULL;
 
   /* p now points to the end of the opcode name, probably whitespace.
      Make sure the name is null terminated by clobbering the
@@ -1493,12 +1482,28 @@ m68k_ip (char *instring)
       for (pdotmove = p; pdotmove > pdot; pdotmove--)
 	*pdotmove = pdotmove[-1];
       *pdot = '.';
-      ++p;
     }
+  return opcode;
+}
+
+/* Parse the operands and fill the_ins for the native GAS path.  */
+static void
+m68k_ip (char *instring, const struct m68k_incant *opcode, char *p)
+{
+  struct m68k_op *opP;
+  const char *s;
+  int tmpreg = 0, baseo = 0, outro = 0, nextword;
+  enum m68k_size siz1, siz2;
+  int losing;
+  int opsfound;
+  struct m68k_op operands_backup[6];
+  LITTLENUM_TYPE words[6];
+  LITTLENUM_TYPE *wordp;
+  unsigned long ok_arch = 0;
 
   if (opcode == NULL)
     {
-      the_ins.error = _("Unknown operator");
+      the_ins.error = p == instring ? _("No operator") : _("Unknown operator");
       return;
     }
 
@@ -4427,11 +4432,14 @@ opforge_valid_fragment (opforge_fragment_view fragment,
 {
   size_t width;
 
+  if (!fragment.data || fragment.len < 2 || (fragment.len & 1)
+      || fragment.len > SIZE_MAX - FRAG_VAR_SIZE)
+    return false;
   if (fragment.state == OPFORGE_FRAGMENT_COMPLETE)
-    return field.kind == OPFORGE_FIXUP_NONE;
+    return field.kind == OPFORGE_FIXUP_NONE && !field.symbol;
   if (fragment.state != OPFORGE_FRAGMENT_RELOCATABLE
       || !field.symbol || !*field.symbol
-      || fragment.len < 4 || (fragment.len & 1)
+      || fragment.len < 4
       || field.offset < 2 || (field.offset & 1))
     return false;
 
@@ -4442,8 +4450,7 @@ opforge_valid_fragment (opforge_fragment_view fragment,
             && (fragment.data[0] & 0xf0) == 0x60
             && !memcmp (fragment.data + 1, "\0\0\0", 3));
   else if (field.kind == OPFORGE_FIXUP_PC16_BE
-           && (fragment.data[1] & 0x3f) == 0x3a
-           && fragment.len <= SIZE_MAX - FRAG_VAR_SIZE)
+           && (fragment.data[1] & 0x3f) == 0x3a)
     width = 2;
   else
     return false;
@@ -4452,45 +4459,77 @@ opforge_valid_fragment (opforge_fragment_view fragment,
           && !memcmp (fragment.data + field.offset, "\0\0\0\0", width));
 }
 
+/* A bare GAS address is unsized.  ABSTOPCREL requires a matching opcode
+   and an effective address admitting both modes 7.1 and 7.2 in the low
+   six bits (see opcode/m68k.h and install_gen_operand).  Checking only
+   for mode 7.1 would incorrectly shorten writable destinations.  */
+static bool
+opforge_can_relax_absolute (const struct m68k_incant *op, const uint8_t *data,
+                            size_t offset)
+{
+  unsigned long bits;
+
+  if (!op || flag_long_jumps || (data[1] & 0x3f) != 0x39)
+    return false;
+  bits = bfd_getb32 (data);
+  for (; op; op = op->m_next)
+    if ((op->m_arch & current_architecture) && op->m_codenum * 2u <= offset
+        && !(op->m_match & 0x003f0000)
+        && (bits & op->m_match) == op->m_opcode)
+      {
+        const char *s;
+        for (s = op->m_operands; *s; s += 2)
+          if (strchr ("*;@!/<", s[0]) && strchr ("sbwl", s[1]))
+            return true;
+      }
+  return false;
+}
+
 static void
 m68k_emit_opforge_fragment (opforge_fragment_view fragment,
-                            opforge_fragment_fixup_view field)
+                            opforge_fragment_fixup_view field,
+                            bool relax_absolute)
 {
   symbolS *symbol = NULL;
   char *start;
 
-  if (!opforge_valid_fragment (fragment, field))
-    {
-      as_bad (_("unsupported or inconsistent .opforge fixup"));
-      return;
-    }
   /* The symbol table owns its copy after the report is released.  */
   if (field.kind != OPFORGE_FIXUP_NONE)
     symbol = symbol_find_or_make (field.symbol);
 
   m68k_begin_instruction ();
-  if (field.kind == OPFORGE_FIXUP_PC16_BE
+  if (relax_absolute || field.kind == OPFORGE_FIXUP_PC16_BE
       || field.kind == OPFORGE_FIXUP_BRANCH_BE)
     {
-      bool branch = field.kind == OPFORGE_FIXUP_BRANCH_BE;
+      int mode;
       size_t prefix = field.offset;
-      size_t tail = fragment.len - prefix - 2;
+      size_t tail = fragment.len - prefix - (relax_absolute ? 4 : 2);
 
-      /* Both forms use the end of the fixed prefix as the PC base.
-         Keep the opcode beside the variable field.  BRANCHBWL may
-         place a byte in the opcode itself.  PCREL1632 starts in mode
-         7.3 and the ordinary converter selects 7.2 if short.  */
+      /* Keep the opcode beside the variable field.  ABSTOPCREL starts
+         in mode 7.2 and restores 7.1 for distant or external symbols.
+         PCREL1632 starts in mode 7.3 and selects 7.2 if short.
+         BRANCHBWL may place a byte in the opcode itself.  */
       frag_grow (prefix + FRAG_VAR_SIZE);
       start = frag_more (prefix);
       memcpy (start, fragment.data, prefix);
-      if (!branch)
-        start[1] |= 1;
-      frag_var (rs_machine_dependent, FRAG_VAR_SIZE, OPFORGE_LOCAL_PC,
-                TAB (branch ? BRANCHBWL : PCREL1632, SZ_UNDEF),
+      if (relax_absolute)
+        {
+          mode = ABSTOPCREL;
+          start[1] = (start[1] & ~0x3f) | 0x3a;
+        }
+      else if (field.kind == OPFORGE_FIXUP_PC16_BE)
+        {
+          mode = PCREL1632;
+          start[1] |= 1;
+        }
+      else
+        mode = BRANCHBWL;
+      frag_var (rs_machine_dependent, FRAG_VAR_SIZE,
+                relax_absolute ? 0 : OPFORGE_LOCAL_PC, TAB (mode, SZ_UNDEF),
                 symbol, SEXT (field.addend), start);
       /* A destination extension follows the relaxed field in the next frag.  */
       if (tail)
-        memcpy (frag_more (tail), fragment.data + prefix + 2, tail);
+        memcpy (frag_more (tail), fragment.data + fragment.len - tail, tail);
       return;
     }
 
@@ -4505,15 +4544,136 @@ m68k_emit_opforge_fragment (opforge_fragment_view fragment,
              symbol, SEXT (field.addend), 0, get_reloc_code (4, 0, pic_none), 0);
 }
 
+/* Unquoted input has already been scrubbed by GAS.  Do not reinterpret
+   an octal literal, a numeric local label (1b), or a dollar symbol as
+   an opForge integer.  Digits inside names such as D0 and .L012 are OK.  */
+static const char *
+opforge_check_unquoted (const char *source, size_t len)
+{
+  const char *p;
+
+  if (flag_mri)
+    return _("MRI syntax is not supported");
+  if (len > 256)
+    return _("instruction exceeds 256 bytes");
+  for (p = source; *p; ++p)
+    {
+      if ((unsigned char) *p > 127)
+        return _("expected an ASCII instruction");
+      if (ISALPHA (*p) || *p == '_')
+        {
+          while (ISALNUM (p[1]) || p[1] == '_')
+            ++p;
+        }
+      else if (ISDIGIT (*p))
+        {
+          if (*p == '0' && ISDIGIT (p[1]))
+            return _("ambiguous leading zero in unquoted instruction");
+          while (ISDIGIT (p[1]))
+            ++p;
+          if (ISALPHA (p[1]) || p[1] == '_')
+            return _("expected plain decimal literals in unquoted instruction");
+        }
+      else if (*p == '$')
+        return _("ambiguous dollar sign in unquoted instruction");
+    }
+  return NULL;
+}
+
+/* Only ordinary instruction diagnostics allow a retry.  A failed request,
+   an internal error or an unhandled fixup must still stop assembly.  */
+static bool
+opforge_declined (const opforge_asm_report *report, uint32_t state)
+{
+  const char *kind = opforge_asm_report_error_kind (report);
+  return (kind && !strcmp (kind, "instruction")
+          && (state == OPFORGE_FRAGMENT_INVALID
+              || state == OPFORGE_FRAGMENT_UNRESOLVED_SYMBOL
+              || state == OPFORGE_FRAGMENT_NEEDS_LAYOUT));
+}
+
+/* Return false only when GAS should parse the original instruction.
+   Never retry after creating a symbol, a fixup or an instruction frag.  */
+static bool
+m68k_opforge (const char *source, size_t len, bool quoted,
+              const struct m68k_incant *opcode)
+{
+  const char *name = quoted ? ".opforge" : "--opforge";
+  bool fallback = !quoted && flag_opforge_gas_fallback;
+  bool handled = true;
+  opforge_asm_report *report;
+  opforge_status status;
+  opforge_fragment_view fragment;
+  opforge_fragment_fixup_view field;
+
+  if (cpu_of_arch (current_architecture) != m68080)
+    {
+      as_bad (_("%s requires the 68080 target"), name);
+      return true;
+    }
+
+  if (!quoted)
+    {
+      const char *reason = opforge_check_unquoted (source, len);
+      if (reason)
+        {
+          if (!fallback)
+            as_bad (_("--opforge: %s -- %s"), reason, source);
+          return !fallback;
+        }
+    }
+
+  report = opforge_asm_encode_68080_relaxable_fragment (source, len);
+  status = opforge_asm_report_status (report);
+  fragment = opforge_asm_report_fragment (report);
+  field = opforge_asm_report_fragment_fixup (report);
+  if (status != OPFORGE_STATUS_OK)
+    {
+      const char *message = opforge_asm_report_message (report);
+      size_t column = opforge_diag_column_from_asm_report (report, 0);
+      if (fallback && status == OPFORGE_STATUS_ASSEMBLE_ERROR
+          && opforge_declined (report, fragment.state))
+        handled = false;
+      else if (message && column && !quoted)
+        as_bad (_("--opforge at instruction column %lu: %s -- %s"),
+                (unsigned long) column, message, source);
+      else if (message && column)
+        as_bad (_(".opforge at instruction column %lu: %s"),
+                (unsigned long) column, message);
+      else
+        as_bad (_("%s: %s"), name, message ? message : _("encoding failed"));
+    }
+  else if (!opforge_valid_fragment (fragment, field))
+    as_bad (_("unsupported or inconsistent %s fixup"), name);
+  else
+    {
+      /* Do not turn a GAS register alias into an external reference.  */
+      symbolS *sym = (!quoted && field.symbol
+                      ? symbol_find_noref (field.symbol, 1) : NULL);
+      if (sym && S_GET_SEGMENT (sym) == reg_section)
+        {
+          if (!fallback)
+            as_bad (_("--opforge: GAS register used as a symbol -- %s"), source);
+          handled = !fallback;
+        }
+      else
+        {
+          bool relax = (field.kind == OPFORGE_FIXUP_ABS32_BE
+                        && opforge_can_relax_absolute (opcode, fragment.data,
+                                                       field.offset));
+          m68k_emit_opforge_fragment (fragment, field, relax);
+        }
+    }
+  opforge_asm_report_free (report);
+  return handled;
+}
+
 /* A single instruction.  Keep section layout, labels and fixups in GAS.  */
 static void
 s_opforge (int ignored ATTRIBUTE_UNUSED)
 {
   char *source, *end;
   int len;
-  opforge_asm_report *report;
-  opforge_fragment_view fragment;
-  opforge_fragment_fixup_view field;
 
   SKIP_WHITESPACE ();
   /* demand_copy_string also accepts a numeric prefix.  */
@@ -4549,35 +4709,15 @@ s_opforge (int ignored ATTRIBUTE_UNUSED)
   demand_empty_rest_of_line ();
 
   m68k_prepare_instruction ();
-  if (cpu_of_arch (current_architecture) != m68080)
-    {
-      as_bad (_(".opforge requires the 68080 target"));
-      return;
-    }
-
-  report = opforge_asm_encode_68080_relaxable_fragment (source, len);
-  fragment = opforge_asm_report_fragment (report);
-  field = opforge_asm_report_fragment_fixup (report);
-  if (!report || opforge_asm_report_status (report) != OPFORGE_STATUS_OK
-      || !fragment.data || !fragment.len)
-    {
-      const char *message = opforge_asm_report_message (report);
-      size_t column = opforge_diag_column_from_asm_report (report, 0);
-      if (message && column)
-        as_bad (_(".opforge at instruction column %lu: %s"),
-                (unsigned long) column, message);
-      else
-        as_bad (_(".opforge: %s"), message ? message : _("encoding failed"));
-    }
-  else
-    m68k_emit_opforge_fragment (fragment, field);
-  opforge_asm_report_free (report);
+  (void) m68k_opforge (source, len, true, NULL);
 }
 #endif
 
 void
 md_assemble (char *str)
 {
+  const struct m68k_incant *opcode;
+  char *insn, *args;
   const char *er;
   short *fromP;
   char *toP = NULL;
@@ -4624,7 +4764,16 @@ md_assemble (char *str)
     }
 
   memset (&the_ins, '\0', sizeof (the_ins));
-  m68k_ip (str);
+  insn = *str == ' ' ? str + 1 : str;
+  opcode = m68k_lookup_opcode (insn, &args);
+#ifdef HAVE_OPFORGE
+  /* Offer instructions, including mnemonics unknown to GAS, to opForge
+     before parsing operands or creating symbols.  Keep pseudo-ops in GAS.  */
+  if (flag_opforge && args != insn && (!opcode || opcode->m_operands)
+      && m68k_opforge (insn, strlen (insn), false, opcode))
+    return;
+#endif
+  m68k_ip (insn, opcode, args);
   er = the_ins.error;
   if (!er)
     {
@@ -4826,6 +4975,11 @@ md_begin (void)
   struct m68k_incant *hack, *slak;
   int i;
 
+#ifdef HAVE_OPFORGE
+  if (flag_opforge_gas_fallback && !flag_opforge)
+    as_fatal (_("--opforge-gas-fallback requires --opforge"));
+#endif
+
   /* Set up hash tables with 68000 instructions.
      similar to what the vax assembler does.  */
   /* RMS claims the thing to do is take the m68k-opcode.h table, and make
@@ -4869,6 +5023,9 @@ md_begin (void)
 	  slak->m_operands = ins->args;
 	  slak->m_arch = ins->arch;
 	  slak->m_opcode = ins->opcode;
+#ifdef HAVE_OPFORGE
+	  slak->m_match = ins->match;
+#endif
 
 	  /* In most cases we can determine the number of opcode words
 	     by checking the second word of the mask.  Unfortunately
@@ -5589,7 +5746,7 @@ opforge_check_local_pc (fragS *frag, segT section)
   if (!S_IS_DEFINED (symbol) || S_GET_SEGMENT (symbol) != section
       || !relaxable_symbol (symbol))
     as_bad_where (frag->fr_file, frag->fr_line,
-                  _(".opforge PC-relative target '%s' must be defined in the same section"),
+                  _("opForge PC-relative target '%s' must be defined in the same section"),
                   S_GET_NAME (symbol));
   else
     {
@@ -5605,7 +5762,7 @@ opforge_check_local_pc (fragS *frag, segT section)
               || !M68K_RESERVED_BRANCH_BYTE (frag, disp)))
         return true;
       as_bad_where (frag->fr_file, frag->fr_line,
-                    _(".opforge PC-relative displacement to '%s' out of range"),
+                    _("opForge PC-relative displacement to '%s' out of range"),
                     S_GET_NAME (symbol));
     }
   return false;
@@ -7883,6 +8040,12 @@ struct option md_longopts[] = {
   {"disp-size-default-32", no_argument, NULL, OPTION_DISP_SIZE_DEFAULT_32},
 #define OPTION_PCREL (OPTION_MD_BASE + 7)
   {"pcrel", no_argument, NULL, OPTION_PCREL},
+#ifdef HAVE_OPFORGE
+#define OPTION_OPFORGE (OPTION_MD_BASE + 8)
+  {"opforge", no_argument, NULL, OPTION_OPFORGE},
+#define OPTION_OPFORGE_GAS_FALLBACK (OPTION_MD_BASE + 9)
+  {"opforge-gas-fallback", no_argument, NULL, OPTION_OPFORGE_GAS_FALLBACK},
+#endif
   {NULL, no_argument, NULL, 0}
 };
 size_t md_longopts_size = sizeof (md_longopts);
@@ -7892,6 +8055,16 @@ md_parse_option (int c, const char *arg)
 {
   switch (c)
     {
+#ifdef HAVE_OPFORGE
+    case OPTION_OPFORGE:
+      flag_opforge = true;
+      break;
+
+    case OPTION_OPFORGE_GAS_FALLBACK:
+      flag_opforge_gas_fallback = true;
+      break;
+#endif
+
     case 'l':			/* -l means keep external to 2 bit offset
 				   rather than 16 bit one.  */
       flag_short_refs = 1;
@@ -8109,6 +8282,13 @@ md_show_usage (FILE *stream)
 --disp-size-default-16	displacement with unknown size is 16 bits\n\
 --disp-size-default-32	displacement with unknown size is 32 bits (default)\n\
 "));
+
+#ifdef HAVE_OPFORGE
+  fprintf (stream, _("\
+--opforge               require opForge for unquoted 68080 instructions\n\
+--opforge-gas-fallback  with --opforge, let GAS assemble unsupported forms\n\
+"));
+#endif
 
   fprintf (stream, _("Architecture variants are: "));
   for (i = 0; m68k_archs[i].name; i++)

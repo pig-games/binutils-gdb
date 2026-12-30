@@ -10,6 +10,10 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+STRICT = ("--opforge",)
+MIXED = ("--opforge", "--opforge-gas-fallback")
+GCC_STRICT = "-Wa," + ",".join(STRICT)
+GCC_MIXED = "-Wa," + ",".join(MIXED)
 
 
 def run(*args, fail=False):
@@ -25,11 +29,11 @@ def check(condition, message):
         raise AssertionError(message)
 
 
-def assemble(assembler, source, cpu="-m68080", fail=False):
+def assemble(assembler, source, cpu="-m68080", fail=False, options=()):
     Path("unit.s").write_bytes(source)
     obj = Path("unit.o")
     obj.unlink(missing_ok=True)
-    messages = run(assembler, "--traditional-format", cpu, "-o", obj, "unit.s", fail=fail)
+    messages = run(assembler, "--traditional-format", cpu, *options, "-o", obj, "unit.s", fail=fail)
     if fail:
         check("Error:" in messages and not obj.exists(), (source, messages))
         return messages
@@ -169,6 +173,8 @@ def absolute_fields(stock, enabled):
         source = template % (b'.opforge "%s"' % instruction)
         obj, warnings = assemble(enabled, source)
         check(not warnings and (obj, warnings) == assemble(stock, ordinary), instruction)
+        check(assemble(enabled, ordinary, options=STRICT) == (obj, warnings),
+              ("automatic external field", instruction))
         head = bytes.fromhex("4e71 " + before)
         code = head + struct.pack(">i", addend) + bytes.fromhex(after + " 4e75")
         code += b"\0" * (-len(code) % 4)
@@ -177,6 +183,11 @@ def absolute_fields(stock, enabled):
         data = b".data\n .long 0\n_External:\n .long 1,2,3\n"
         check(assemble(enabled, source + data) == assemble(stock, ordinary + data),
               ("data section binding", instruction))
+        # A nearby address can shrink only if GAS allows a PC-relative
+        # effective address. Also check masks and trailing displacements.
+        local = ordinary + b"_External:\n .long 1,2,3\n"
+        check(assemble(enabled, local, options=STRICT) == assemble(stock, local),
+              ("automatic local field", instruction))
 
     # GAS may shorten nearby loads and LEA to PC-relative addressing.
     # Compare fixed-size fragments with an explicit absolute-long operand.
@@ -286,7 +297,7 @@ def pc_relative(stock, enabled):
                  b".comm target,4\n", b".set target,external\n"):
         error = assemble(enabled, b'.text\n .opforge "lea target(pc),a0"\n' + tail, fail=True)
         check("unit.s:2:" in error and "same section" in error, error)
-    # Only .opforge imposes the same-section restriction. Ordinary GAS
+    # Only opForge imposes the same-section restriction. Ordinary GAS
     # must still generate imports and inter-section relocations.
     for tail in (b"", b".data\ntarget: .long 0\n"):
         ordinary = b".text\n lea target(pc),a0\n" + tail
@@ -345,6 +356,8 @@ def integer_branches(stock, enabled):
         check(assemble(enabled, ordinary) == expected, ("ordinary branch changed", ordinary))
         actual = assemble(enabled, quoted)
         check(actual == expected, ("branch object or diagnostic", quoted))
+        plain = layout % tuple(insn for insn, _ in pairs)
+        check(assemble(enabled, plain, options=MIXED) == expected, ("unquoted branches", plain))
         obj, messages = actual
         start = obj.index(struct.pack(">I", 0x3e9)) + 8  # HUNK_CODE, size
         return obj[start:], messages
@@ -424,6 +437,86 @@ def integer_branches(stock, enabled):
     print("PASS integer branches, reserved bytes, cascading relaxation and signed limits")
 
 
+def unquoted(stock, disabled, enabled):
+    help_text = run(enabled, "--help")
+    check("--opforge" not in run(disabled, "--help"), "disabled help advertises opForge")
+    for option in MIXED:
+        check(option in help_text, help_text)
+        check(option in run(disabled, option, "--help", fail=True), option)
+    error = run(enabled, "-m68080", MIXED[1], "-o", "bad.o", "unit.s", fail=True)
+    check("requires --opforge" in error and not Path("bad.o").exists(), error)
+
+    # Neither a bare PADD.B nor the retained zero displacement can be
+    # reproduced by trying the native assembler first.
+    plain = (b".text\n.globl before,after\nbefore: add.l d1,d0\n"
+             b" PADD.B d0,d1,d2\n move.l 0(a0),d0\n bne .L012\n nop\n.L012:\n"
+             b" lea after(pc),a0\n move.l #_A0b+4,d1\nafter: rts\n")
+    quoted = (b'.text\n.globl before,after\nbefore: .opforge "add.l d1,d0"\n'
+              b' .opforge "padd.b d0,d1,d2"\n .opforge "move.l 0(a0),d0"\n'
+              b' .opforge "bne .L012"\n nop\n.L012:\n .opforge "lea after(pc),a0"\n'
+              b' .opforge "move.l #_A0b+4,d1"\nafter: rts\n')
+    expected = assemble(enabled, quoted)
+    check(not expected[1] and bytes.fromhex("d081 fe00 1210 2028 0000 6602 4e71") in expected[0],
+          "opForge instruction widths")
+    check(assemble(enabled, plain, fail=True) == assemble(stock, plain, fail=True),
+          "automatic encoding enabled by default")
+    for mode in (STRICT, MIXED, MIXED[::-1]):
+        check(assemble(enabled, plain, options=mode) == expected, ("opForge precedence", mode))
+    for mode in (STRICT, MIXED):
+        for cpu, source in [("-m68000", b" nop\n"), ("-m68080", b".arch 68000\n nop\n")]:
+            error = assemble(enabled, source, cpu, fail=True, options=mode)
+            check("--opforge requires the 68080 target" in error, error)
+        # A quoted request is always strict. Late errors cannot retry
+        # after a relaxation decision, even if ordinary GAS accepts the line.
+        for source, reason in [(b'.opforge "move.l #0,d0"', ".opforge at instruction column"),
+                               (b"bsr _External", "same section"),
+                               (b"lea _External(pc),a0", "same section"),
+                               (b"bra here-2147483647", "out of range")]:
+            error = assemble(enabled, b".text\nhere: " + source + b"\n", fail=True, options=mode)
+            check("unit.s:2:" in error and reason in error, (source, error))
+
+    # The GAS reader still owns macros, includes, separators and pseudo-ops.
+    Path("macros.s").write_bytes(b".macro sum reg\n add.l \\reg,d0\n.endm\n")
+    directives = (b'.include "macros.s"\n.text\n.globl _start\n_start: sum d1 | comment\n'
+                  b' dc.w 3\n .word 2\n nop; rts\n.data\n .long _start\n')
+    check(assemble(enabled, directives, options=STRICT) == assemble(stock, directives),
+          "GAS reader or Motorola pseudo-op changed")
+    for pad in (1, 2):
+        body = b".text\n.space %d\n.globl before,after\nbefore: nop\nafter: rts\n" % pad
+        check(assemble(enabled, body, options=STRICT) == assemble(stock, body),
+              ("automatic code label or odd-address warning", pad))
+
+    # These are genuine GAS forms. In particular 010 is octal, 1b names
+    # a backward label and fp is a register. Never reinterpret them silently.
+    for instruction in (b"move.l #0,d0", b"jne done", b"dbra d0,done", b"move.l 4(a0,d0),d1",
+                        b"add.l %d0,%d1", b"moveq #010,d0", b"moveq #0x10,d0",
+                        b"move.l #$10,d0", b"move.l _a0b+010,d0", b"bne 1b", b"move.l fp,d0",
+                        b"move.l #_" + b"x" * 256 + b",d0"):
+        source = b".text\n1: nop\n " + instruction + b"\ndone: rts\n"
+        error = assemble(enabled, source, fail=True, options=STRICT)
+        check("unit.s:3:" in error and "--opforge" in error, (instruction, error))
+        check(assemble(enabled, source, options=MIXED) == assemble(stock, source),
+              ("fallback changed native assembly", instruction))
+    for option in ("--pcrel", "-S", "-k"):
+        source = b".text\n jsr done\n move.l done,4(a2)\ndone: rts\n"
+        check(assemble(enabled, source, options=(*STRICT, option))
+              == assemble(stock, source, options=(option,)), ("GAS sizing option", option))
+    for destination in (b".data\n", b".space 33000\n"):
+        source = (b".text\n jsr done\n movem.l done,d1-d3\n move.l done,4(a2)\n rts\n"
+                  + destination + b"done: .long 0\n")
+        check(assemble(enabled, source, options=STRICT) == assemble(stock, source),
+              ("retained absolute field", destination))
+    source = b".text\n jsr _External\n"
+    check(assemble(enabled, source, options=(*MIXED, "--pcrel"), fail=True)
+          == assemble(stock, source, options=("--pcrel",), fail=True),
+          "fallback masked GAS range policy")
+    for invalid in (b"badop d1", b"addq.l #9,d1", b".not_a_directive d0"):
+        source = b".text\n " + invalid + b"\n"
+        check(assemble(enabled, source, options=MIXED, fail=True)
+              == assemble(stock, source, fail=True), ("fallback diagnostic", invalid))
+    print("PASS strict unquoted opForge, explicit GAS fallback, syntax and layout safeguards")
+
+
 def direct(disabled, enabled, prefix):
     stock = prefix / "m68k-amigaos/bin/as" if prefix else disabled
     source = (HERE / "direct.s").read_bytes()
@@ -500,6 +593,7 @@ def direct(disabled, enabled, prefix):
     absolute_fields(stock, enabled)
     pc_relative(stock, enabled)
     integer_branches(stock, enabled)
+    unquoted(stock, disabled, enabled)
 
 
 def probe_link(gcc, flags, level, use, fixture, symbol, entry=None):
@@ -529,8 +623,8 @@ def probe_link(gcc, flags, level, use, fixture, symbol, entry=None):
     for pattern in patterns[fixture]:
         check(re.search(r'\.opforge "' + pattern + '"', text), (pattern, text))
 
-    def build(option):
-        run(gcc, *flags, level, option, "-c", source, "-o", "external.o")
+    def build(*options):
+        run(gcc, *flags, level, *options, "-c", source, "-o", "external.o")
         run(gcc, *flags, level, "external-main.o", "external.o", "-o", "external-probe")
         return Path("external.o").read_bytes(), Path("external-probe").read_bytes()
 
@@ -538,6 +632,9 @@ def probe_link(gcc, flags, level, use, fixture, symbol, entry=None):
     actual = build(use)
     check(symbol.encode() in actual[0] and actual == reference,
           f"{fixture} object or executable mismatch at {level}")
+    plain = "-DPLAIN_ASM" if fixture == "branches" else "-DGAS_REFERENCE"
+    check(build(use, plain, GCC_MIXED) == reference,
+          f"unquoted {fixture} object or executable mismatch at {level}")
     if entry is None:
         print(f"PASS {level} GCC {fixture}, complete debug object and executable")
         return
@@ -545,6 +642,34 @@ def probe_link(gcc, flags, level, use, fixture, symbol, entry=None):
                   "-o", "missing-definition", fail=True)
     check("undefined reference" in missing and symbol.lstrip("_") in missing, missing)
     print(f"PASS {level} GCC {fixture}, C definition and missing definition")
+
+
+def plain_c(gcc, flags, level, use, enabled):
+    source, caller = HERE / "plain.c", HERE / "plain-main.c"
+    args = [gcc, *flags, level]
+    trace = run(*args, use, GCC_MIXED, "-###", "-c", source)
+    check(f"{enabled} --traditional-format -m68080 {' '.join(MIXED)}" in trace, trace)
+    run(*args, use, GCC_STRICT, "-S", source, "-o", "plain.s")
+    text = Path("plain.s").read_text()
+    check(".opforge" not in text and re.search(r'add\.l d[0-7],d[0-7]', text), text)
+
+    def build(*options):
+        run(*args, *options, "-c", source, "-o", "plain.o")
+        return Path("plain.o").read_bytes()
+
+    def link(*options):
+        run(*args, *options, "-c", caller, "-o", "plain-main.o")
+        run(*args, "plain-main.o", "plain.o", "-o", "plain")
+        return Path("plain-main.o").read_bytes(), Path("plain").read_bytes()
+
+    obj = build()
+    reference = link()
+    check(build(use, GCC_STRICT) == obj, f"strict add object at {level}")
+    error = run(*args, use, GCC_STRICT, "-c", caller, "-o", "strict.o", fail=True)
+    check("--opforge" in error and "pea " in error, error)
+    check(link(use, GCC_MIXED) == reference, f"mixed caller and executable at {level}")
+    check(build(use, GCC_MIXED) == obj, f"mixed add object at {level}")
+    print(f"PASS {level} plain C inline assembly, strict rejection and opt-in GAS fallback")
 
 
 def compiler(prefix, disabled, enabled):
@@ -556,6 +681,7 @@ def compiler(prefix, disabled, enabled):
                                              ("libnix/include", "sys-include", "ndk-include")]
     use = "-B" + str(enabled.parent) + "/"
     for level in ("-O0", "-O2"):
+        plain_c(gcc, flags, level, use, enabled)
         probe_link(gcc, flags, level, use, "fixed", "_transform")
         probe_link(gcc, flags, level, use, "external", "_External", "_address")
         probe_link(gcc, flags, level, use, "addends", "_Table", "_second")
@@ -593,9 +719,16 @@ def compiler(prefix, disabled, enabled):
                 check(compile_and_link("-DGAS_REFERENCE", "-B" + str(tool.parent) + "/") == reference,
                       f"ordinary compilation changed with {tool}")
             check(compile_and_link(use) == reference, f"inline Hunk mismatch at {level}")
+            if driver == gcc:
+                check(compile_and_link(use, "-DGAS_REFERENCE", GCC_MIXED) == reference,
+                      f"unquoted extended assembly mismatch at {level}")
             print(f"PASS {driver.name} {level} substitution, complete debug object and executable")
         run(gcc, *flags, level, use, "-c", HERE / "ammx.c", "-o", "ammx.o")
-        check(bytes.fromhex("fe00 1210") in Path("ammx.o").read_bytes(), "inline PADD.B")
+        quoted = Path("ammx.o").read_bytes()
+        check(bytes.fromhex("fe00 1210") in quoted, "inline PADD.B")
+        run(gcc, *flags, level, use, GCC_STRICT, "-DPLAIN_ASM",
+            "-c", HERE / "ammx.c", "-o", "ammx.o")
+        check(Path("ammx.o").read_bytes() == quoted, f"unquoted PADD.B at {level}")
         run(gcc, *flags, level, "-c", HERE / "fixture.c", "-o", "fixture.o")
         run(gcc, *flags, level, "fixture.o", "inline.o", "ammx.o", "-o", "probe-ammx")
         probe = Path("probe-ammx").read_bytes()

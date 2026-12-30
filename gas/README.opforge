@@ -1,9 +1,11 @@
 Apollo GAS with opForge
 =======================
 
-This optional m68k pseudo-op takes a single instruction after GCC substitutes
-the operands. GCC, the stock assembler, the linker and the SDK stay installed
-as they are. The compiler option -B selects a directory containing only as.
+Apollo GAS can pass individual 68080 instructions to opForge after GCC
+substitutes the operands. Choose ordinary inline assembly with --opforge
+or select single instructions with .opforge. GCC, the stock assembler,
+the linker and the SDK stay installed as they are. The compiler option
+-B selects a directory containing only as.
 
 Build on macOS or Linux
 -----------------------
@@ -32,8 +34,8 @@ The disabled assembler supplies the ordinary GAS reference. Tests compare
 complete Hunk objects and diagnostics and check instruction encodings,
 exported symbol offsets, absolute relocations before and after extension
 words, signed addends, odd-address warnings, integer branches at all three
-widths, cascading relaxation, signed range limits, invalid inputs and
-rejection of .opforge in the disabled build.
+widths, cascading relaxation, signed range limits, invalid inputs, strict
+and mixed assembly, and rejection of the extension in the disabled build.
 
 With the Apollo SDK installed, run the full suite from the same directory.
 It uses the SDK assembler as an independent reference, checks labels with
@@ -58,8 +60,80 @@ otool -L or readelf -d. No libopforge shared object is needed. The intermediate
 rust/ directory in the build tree can be discarded after linking. Use a fresh
 directory to change build settings.
 
-Use from C or C++
------------------
+Ordinary inline assembly from C
+-------------------------------
+
+The enabled assembler defaults to ordinary GAS for unquoted instructions.
+Use -Wa to forward the following options to the assembler at compile time.
+
+    GCC option                              Unquoted instructions
+    (none)                                  GAS
+    -Wa,--opforge                           opForge, error on unsupported forms
+    -Wa,--opforge,--opforge-gas-fallback    opForge first, GAS on a decline
+
+The fallback switch requires --opforge. Both switches apply to the entire
+assembly input, including instructions emitted by the compiler outside
+inline assembly. The disabled build accepts neither switch.
+
+The complete example is in plain.c and plain-main.c. No special syntax is
+needed for the inline instruction.
+
+    unsigned add(unsigned a, unsigned b)
+    {
+        __asm__ ("add.l %[rhs],%[sum]"
+                 : [sum] "+d" (a)
+                 : [rhs] "d" (b)
+                 : "cc");
+        return a;
+    }
+
+Build the function in strict mode. Apollo GCC 6.5.0b emits instructions
+such as pea 2.w for the caller that the fragment API does not accept.
+Enable fallback on that translation unit. Link using the installed tools.
+
+    examples=$root/gas/testsuite/gas/m68k/opforge
+    cc=$gccroot/bin/m68k-amigaos-gcc
+    flags="-noixemul -O2 -m68080 -m68881 -ffast-math -fomit-frame-pointer -DREGPARM=4 -g"
+    cd "$work"
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge -c "$examples/plain.c" -o plain.o
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge,--opforge-gas-fallback \
+        -c "$examples/plain-main.c" -o plain-main.o
+    "$cc" $flags plain-main.o plain.o -o plain
+
+Expect "40 + 2 = 42" and exit 0. For a direct .s file, pass --opforge
+and optionally --opforge-gas-fallback directly to as. For example,
+
+    printf '.text\n padd.b d0,d1,d2\n rts\n' > packed.s
+    "$work/with/bin/as" --traditional-format -m68080 --opforge -o packed.o packed.s
+
+GAS still reads labels, directives, includes, macros, comments and statement
+separators. It owns symbols, fixups, range checks, relaxation and Hunk output.
+The encoder sees one instruction at a time, before GAS parses its operands.
+Fallback lets GAS try the original instruction only if opForge declines it
+before emission. If both reject it, GAS reports the error. A wrong CPU,
+an internal API error, a malformed fixup or a later layout error always
+fails. For example, an accepted branch still needs a same-section target.
+
+Use ordinary decimal literals without leading zeros in shared syntax.
+GAS can read 010 as octal, 1b as a backward label and $10 as a symbol.
+Strict mode rejects these ambiguous forms. Fallback lets GAS interpret
+them, as well as native register aliases such as fp, MRI syntax and forms
+outside the fragment contract. Use an explicit .opforge string for
+opForge-specific literal syntax.
+
+opForge takes precedence even for mnemonics GAS knows. For example,
+move.l 0(a0),d0 retains its displacement word and an unsized bne can
+relax to a byte. A bare address such as jsr local is still unsized in
+ordinary GAS source. When the GAS opcode and operand tables confirm a
+legal PC-relative alternative, GAS can shorten it, preserving register
+masks and destination displacements. Distant targets, imports and writable
+destinations keep absolute fields. Use .opforge for a fixed ABS32 field.
+
+Selecting individual instructions
+---------------------------------
+
+The quoted pseudo-op works with any of the three modes above. It is
+always strict, including when --opforge-gas-fallback is present.
 
     unsigned add(unsigned a, unsigned b)
     {
@@ -68,13 +142,10 @@ Use from C or C++
         return a;
     }
 
-A direct GAS file can use .opforge "add.l d1,d0" on its own line. To build
-the examples with the original linker and a separately compiled caller,
+A direct GAS file can use .opforge "add.l d1,d0" on its own line. From the
+same build directory with the variables above, build the quoted example
+with the original linker and a separately compiled caller.
 
-    examples=$root/gas/testsuite/gas/m68k/opforge
-    cc=$gccroot/bin/m68k-amigaos-gcc
-    flags="-noixemul -O2 -m68080 -m68881 -ffast-math -fomit-frame-pointer -DREGPARM=4 -g"
-    cd "$work"
     "$work/with/bin/as" --traditional-format -m68080 -o direct.o "$examples/direct.s"
     "$cc" $flags -B"$work/with/bin/" -c "$examples/inline.c" -o inline.o
     "$cc" $flags -c "$examples/main.c" -o main.o
@@ -92,9 +163,10 @@ the same example with m68k-amigaos-g++. The test reports a skip if absent.
 Instruction contract
 --------------------
 
-The effective GAS CPU must be 68080. Use one unescaped double-quoted string
-of 1 to 256 ASCII bytes. No NUL, newline, trailing tokens, instruction
-separators or comments inside the string. The usual GAS scrubber runs first.
+The effective GAS CPU must be 68080. Each opForge instruction takes 1 to
+256 ASCII bytes. For .opforge use one unescaped double-quoted string.
+No NUL, newline, trailing tokens, instruction separators or comments inside
+the string. The usual GAS scrubber runs first.
 The handler rejects backslashes before GAS can normalize them. An optional
 scrubber marker distinguishes a real closing quote from a synthetic one at
 EOF, preserving GAS recovery for ordinary strings and nested inputs.
@@ -127,8 +199,8 @@ track of pending code labels and relaxes surrounding branches. The package
 retains the displacement word in 0(a0). Use (a0) for the short encoding
 or 0.w(a0) in an ordinary GAS reference for the word encoding.
 
-Use the ordinary GAS spelling jne when GAS should choose a byte, word or
-long displacement. In this fork bne is an alias for bne.w. In a standalone
+In ordinary GAS use jne for automatic branch sizing. With --opforge use
+bne. Without --opforge this fork aliases bne to bne.w. In a standalone
 test with "bne done", ".space 32766" and "done: rts", the SDK assembler
 emitted 6600 8000 without a diagnostic, wrapping the forward displacement.
 Both local builds reproduced it. With jne all three emitted 66FF 0000 8002
@@ -661,6 +733,27 @@ and completion markers, AmigaCtl job IDs, fixture digests, exit codes
 and the contents of both files. The AmigaCtl log and output digests
 also matched. AmigaCtl reported FPGA without a core build number.
 The checks cover integer branches only.
+
+Unquoted C and assembly results, 2026-12-30
+-------------------------------------------
+
+At -O0 and -O2 the strict plain.c function and the caller compiled with
+explicit GAS fallback matched the SDK debug objects and linked programs.
+The same comparison passed for the eight existing scalar probes with
+unquoted assembly and fallback. ApolloDemo also matched the SDK byte for
+byte at both levels, including the executable. The unquoted PADD.B probe
+matched the quoted object and linked successfully.
+
+FS-UAE ran the nine scalar probes at each level with 68080 probe code,
+a 68040 caller and a 68040 link. All 18 returned zero with the expected
+output. The host checked fresh start and completion markers, stdout and
+the binary results from the eight file-producing probes. The plain example
+printed "40 + 2 = 42". An earlier attempt with a 68080 caller stalled.
+That caller contained cmpiw.l, also present in the SDK reference. Keep
+the caller and link targeted to the emulated CPU for this check.
+
+These runs cover scalar code in FS-UAE. No new A6000 or AMMX execution
+is claimed for the unquoted modes.
 
 Toolchain baseline
 ------------------

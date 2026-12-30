@@ -2,6 +2,8 @@
 /* Apollo GAS enables automatic branch sizing with the j mnemonics. */
 #ifdef GAS_REFERENCE
 #define BRANCH(op, gas, target) gas " " target
+#elif defined(PLAIN_ASM)
+#define BRANCH(op, gas, target) op " " target
 #else
 #define BRANCH(op, gas, target) ".opforge \"" op " " target "\""
 #endif
