@@ -10,7 +10,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at f0bc74b7013d18667c1a713cb6f094d4d877bb9c. Use paths without spaces.
+worktree at a534d3ea2a294dbbde9926de619cc4f3de0f6f2b. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -646,19 +646,21 @@ Integer branch results, 2026-12-30
 
 At -O0 and -O2 the branches.c debug objects and linked executables
 matched stock Apollo GAS using the corresponding j forms byte for byte.
-Both C files and the link targeted the 68080 on the physical A6000
-(Exec 51.3). The tests covered both paths through GCC asm goto, a
-backward byte BNE, a word BRA and a long BSR to .Lfar+2 followed by RTS.
+FS-UAE ran the 68080 probe object with a 68040 caller and link. On the
+physical A6000 (Exec 51.3) both C files and the link targeted the 68080.
+The tests covered both paths through GCC asm goto, a backward byte BNE,
+a word BRA and a long BSR to .Lfar+2 followed by RTS.
 
     Level   AmigaCtl job       Exit   Result words
     -O0     000000370000042f     0    11223344 55667788 00000008
     -O2     0000003700000436     0    11223344 55667788 00000008
 
-Both runs logged "branches matched, calls=8" and wrote the 12 bytes
-above to output.bin. The host checked the job IDs, fixture digests,
-exit codes and digests of the returned log and output. AmigaCtl
-reported FPGA without a core build number. The checks cover integer
-branches only.
+All four runs exited zero, logged "branches matched, calls=8" and wrote
+the 12 bytes above to output.bin. The host checked fresh FS-UAE start
+and completion markers, AmigaCtl job IDs, fixture digests, exit codes
+and the contents of both files. The AmigaCtl log and output digests
+also matched. AmigaCtl reported FPGA without a core build number.
+The checks cover integer branches only.
 
 Toolchain baseline
 ------------------
