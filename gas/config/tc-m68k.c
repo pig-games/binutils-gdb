@@ -4423,8 +4423,35 @@ m68k_begin_instruction (void)
    these PCREL1632 operands for the stricter checks after layout.  */
 #define OPFORGE_LOCAL_PC 1
 
-/* Only accept the supported field before touching GAS state.  The symbol
-   table owns its copy of the name after the report is released.  */
+/* Check the field and the entire placeholder before touching GAS state.
+   The 68k family has already validated the surrounding extension words.  */
+static bool
+opforge_valid_fragment (opforge_fragment_view fragment,
+                        opforge_fragment_fixup_view field)
+{
+  size_t width;
+
+  if (fragment.state == OPFORGE_FRAGMENT_COMPLETE)
+    return field.kind == OPFORGE_FIXUP_NONE;
+  if (fragment.state != OPFORGE_FRAGMENT_RELOCATABLE
+      || !field.symbol || !*field.symbol
+      || fragment.len < 4 || (fragment.len & 1)
+      || field.offset < 2 || (field.offset & 1))
+    return false;
+
+  if (field.kind == OPFORGE_FIXUP_ABS32_BE)
+    width = 4;
+  else if (field.kind == OPFORGE_FIXUP_PC16_BE
+           && (fragment.data[1] & 0x3f) == 0x3a
+           && fragment.len <= SIZE_MAX - FRAG_VAR_SIZE)
+    width = 2;
+  else
+    return false;
+
+  return (field.offset <= fragment.len - width
+          && !memcmp (fragment.data + field.offset, "\0\0\0\0", width));
+}
+
 static void
 m68k_emit_opforge_fragment (opforge_fragment_view fragment,
                             opforge_fragment_fixup_view field)
@@ -4432,45 +4459,37 @@ m68k_emit_opforge_fragment (opforge_fragment_view fragment,
   symbolS *symbol = NULL;
   char *start;
 
-  if (fragment.state == OPFORGE_FRAGMENT_RELOCATABLE
-      && field.kind == OPFORGE_FIXUP_PC16_BE
-      && field.symbol && *field.symbol
-      && field.offset == 2 && fragment.len == 4
-      && (fragment.data[1] & 0x3f) == 0x3a
-      && fragment.data[2] == 0 && fragment.data[3] == 0)
-    {
-      symbol = symbol_find_or_make (field.symbol);
-      m68k_begin_instruction ();
-      /* Keep the opcode and variable tail together, as in md_assemble.
-         PCREL1632 starts in mode 7.3 and switches to 7.2 if short.
-         The ordinary converter supplies the extension and PC adjustment.  */
-      frag_grow (2 + FRAG_VAR_SIZE);
-      start = frag_more (2);
-      memcpy (start, fragment.data, 2);
-      start[1] |= 1;
-      frag_var (rs_machine_dependent, FRAG_VAR_SIZE, OPFORGE_LOCAL_PC,
-                TAB (PCREL1632, SZ_UNDEF), symbol, SEXT (field.addend), start);
-      return;
-    }
-
-  /* The field can follow other extension words or precede more of them.
-     Check its extent before doing pointer arithmetic, even on 32-bit hosts.  */
-  if (fragment.state == OPFORGE_FRAGMENT_RELOCATABLE
-      && field.kind == OPFORGE_FIXUP_ABS32_BE
-      && field.symbol && *field.symbol
-      && fragment.len >= 6 && (fragment.len & 1) == 0
-      && field.offset >= 2 && (field.offset & 1) == 0
-      && field.offset <= fragment.len - 4
-      && !memcmp (fragment.data + field.offset, "\0\0\0\0", 4))
-    symbol = symbol_find_or_make (field.symbol);
-  else if (fragment.state != OPFORGE_FRAGMENT_COMPLETE
-           || field.kind != OPFORGE_FIXUP_NONE)
+  if (!opforge_valid_fragment (fragment, field))
     {
       as_bad (_("unsupported or inconsistent .opforge fixup"));
       return;
     }
+  /* The symbol table owns its copy after the report is released.  */
+  if (field.kind != OPFORGE_FIXUP_NONE)
+    symbol = symbol_find_or_make (field.symbol);
 
   m68k_begin_instruction ();
+  if (field.kind == OPFORGE_FIXUP_PC16_BE)
+    {
+      size_t prefix = field.offset;
+      size_t tail = fragment.len - prefix - 2;
+
+      /* Keep the opcode and any fixed prefix together with the variable
+         field.  PCREL1632 uses the end of this prefix as its PC base.
+         Start in mode 7.3.  The ordinary converter selects 7.2 if short
+         and supplies the extra extension and PC adjustment if long.  */
+      frag_grow (prefix + FRAG_VAR_SIZE);
+      start = frag_more (prefix);
+      memcpy (start, fragment.data, prefix);
+      start[1] |= 1;
+      frag_var (rs_machine_dependent, FRAG_VAR_SIZE, OPFORGE_LOCAL_PC,
+                TAB (PCREL1632, SZ_UNDEF), symbol, SEXT (field.addend), start);
+      /* A destination extension follows the relaxed field in the next frag.  */
+      if (tail)
+        memcpy (frag_more (tail), fragment.data + prefix + 2, tail);
+      return;
+    }
+
   start = frag_more (fragment.len);
   memcpy (start, fragment.data, fragment.len);
 
@@ -5557,8 +5576,8 @@ md_convert_frag_1 (fragS *fragP)
 #ifdef HAVE_OPFORGE
 /* Forward labels and final widths are now known.  Check in wide arithmetic
    before fixup_segment can clear fx_pcrel or truncate the value.  Both
-   forms use the PC immediately following the opcode, even when the long
-   displacement follows an extra extension word.  */
+   forms use the start of the variable field after the fixed prefix,
+   even when the long displacement follows an extra extension word.  */
 static bool
 opforge_check_local_pc (fragS *frag, segT section)
 {

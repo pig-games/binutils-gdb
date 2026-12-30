@@ -204,9 +204,9 @@ def absolute_fields(stock, enabled):
 
 
 def pc_relative(stock, enabled):
-    def compare(layout, instruction):
-        ordinary = layout % instruction
-        source = layout % (b'.opforge "%s"' % instruction)
+    def compare(layout, *instructions, reference=None):
+        ordinary = layout % (reference or b"\n ".join(instructions))
+        source = layout % b"\n ".join(b'.opforge "%s"' % insn for insn in instructions)
         actual = assemble(enabled, source)
         reference = assemble(stock, ordinary)
         check(actual == reference, ("PC-relative layout", source))
@@ -215,12 +215,31 @@ def pc_relative(stock, enabled):
 
     forward = b".text\n.globl before,after\nbefore:\n %s\nafter:\n rts\ntarget: .long 1,2,3\n"
     backward = b".text\ntarget: .long 1,2,3\n nop\n %s\n rts\n"
-    for instruction in (b"lea target(pc),a0", b"lea.l target-4(pc),a7",
-                        b"move.l 4+target(pc),d7", b"movea.l target+4(pc),a2",
-                        b"move.l -4+target(pc),a1"):
-        for layout in (forward, backward, forward.replace(b"target:", b" .space 33000\ntarget:"),
-                       backward.replace(b" nop", b" .space 33000")):
+    for layout in (forward, backward, forward.replace(b"target:", b" .space 33000\ntarget:"),
+                   backward.replace(b" nop", b" .space 33000")):
+        for instruction in (b"lea target(pc),a0", b"lea.l target-4(pc),a7",
+                            b"move.l 4+target(pc),d7", b"movea.l target+4(pc),a2",
+                            b"move.l -4+target(pc),a1"):
             compare(layout, instruction)
+        # GAS can fold a zero displacement into plain indirection.
+        compare(layout, b"move.w target(pc),0(a3)", reference=b"move.w target(pc),0.w(a3)")
+        compare(layout, b"pea target(pc)", b"jsr target+2(pc)",
+                b"jmp target(pc)", b"movem.l target-8(pc),d0-d3", b"movem.w target(pc),a1-a2",
+                b"movem.l target(pc),d1", b"movem.w 2+target(pc),a4",
+                b"move.l 4+target(pc),-32768(a5)",
+                b"move.b target(pc),32767(a1)", b"move.b target(pc),(a3)+",
+                b"move.w target(pc),d2", b"movea.w target(pc),a1", b"move.l target(pc),-(a4)",
+                b"add.l target(pc),d2", b"sub.b target(pc),d3", b"cmpa.w target(pc),a0",
+                b"and.w target(pc),d0", b"or.b target(pc),d3", b"muls.w target(pc),d1",
+                b"divu.w target(pc),d7", b"tst.l target(pc)", b"chk.w target(pc),d1")
+
+    # Apollo SDK vasm 2.0g -m68080. Stock GAS lacks these modifying forms.
+    for pad, expected in [(b"", "42ba 0006 467a 0002"),
+                          (b" .space 33000\n", "42bb 0170 0000 80f6 467b 0170 0000 80ee")]:
+        source = (b'.text\n .opforge "clr.l target(pc)"\n .opforge "not.w target(pc)"\n'
+                  + pad + b"target: rts\n")
+        obj, warnings = assemble(enabled, source)
+        check(not warnings and bytes.fromhex(expected) in obj, ("Apollo PC-relative", pad))
 
     # Growing a forward instruction moves its own target by four more bytes.
     for size, expected in [(32765, "41fa 7fff"), (32766, "41fb 0170 0000 8004")]:
@@ -236,6 +255,25 @@ def pc_relative(stock, enabled):
         obj = compare(layout, b"lea target(pc),a1")
         check(bytes.fromhex("6600 0084 43fb 0170 0000 816a") in obj, ("branch and LEA", branch))
     compare(b".text\n .byte 1\nodd: %s\n .balign 4\ntarget: rts\n", b"move.l target(pc),d0")
+    # A growing PC field shifts a trailing word, another PC field, the
+    # preceding branch and the Hunk relocation for the external address.
+    for prefix in (b" jne after\n", b" .byte 1\n"):
+        layout = (b".text\n.globl before,after\n" + prefix + b"before: %s\n"
+                  b" .space 106\nafter: nop\n .space 33000\ntarget: rts\n")
+        obj = compare(layout, b"move.l target+4(pc),-12(a1)", b"movem.l target(pc),d0-d3",
+                      b"move.l _External-4,8(a0)")
+        if prefix.startswith(b" jne"):
+            check(bytes.fromhex("6600 0088 237b 0170") in obj, "cascading relaxation")
+    # Cross multiple GAS frag allocations. The same label needs both
+    # widths. Force ABS32 in the reference so its fixups keep source order
+    # relative to the ordinary .long reference to the same external.
+    mixed = (b"movem.l target(pc),d0-d3", b"move.l 4+_External,8(a0)",
+             b"move.w target-2(pc),-12(a1)") * 1800
+    layout = (b".text\n.globl before,target\nbefore: jne target\n %s\n"
+              b" .long _External+8\n .balign 8\ntarget: rts\n")
+    ordinary = b"\n ".join(mixed).replace(b"_External", b"_External.l")
+    compare(layout, *mixed, reference=ordinary)
+    pc_extensions(compare, enabled)
     # Check the final signed long limits, including the growth of the
     # forward reference itself. One more byte must fail in either direction.
     for layout, expr, field in [
@@ -257,9 +295,44 @@ def pc_relative(stock, enabled):
                    b'.text\ntarget: .opforge "lea target-2147483647(pc),a0"\n'):
         check("out of range" in assemble(enabled, layout, fail=True), layout)
     for body in (b"lea target.w(pc),a0", b"lea target(pc,d1),a0", b"move.l d1,target(pc)",
+                 b"movem.l d0-d3,target(pc)", b"movem.l target(pc),d1-other",
+                 b"move.l target(pc),other", b"move.l target(pc),target(pc)",
+                 b"move.w target(pc),other(a0)", b"move.w target(pc),32768(a0)",
+                 b"jsr target.l(pc)", b"pea target(pc,d1)", b"jmp target+4+4(pc)",
                  b"lea target+another(pc),a1", b"move.l #target(pc),d0", b"lea 4(pc),a0"):
         assemble(enabled, b'.text\n .opforge "' + body + b'"\ntarget: rts\n', fail=True)
     print("PASS same-section PC-relative relaxation, signed ranges and rejection of imports")
+
+
+def pc_extensions(compare, enabled):
+    # The register mask moves the architectural PC forward to byte 4.
+    # A trailing destination word increases the distance to forward targets.
+    for insn, head, wide, tail, pc in [
+            (b"movem.l %s(pc),d0-d3", "4cfa 000f", "4cfb 000f 0170", "", 4),
+            (b"move.l %s(pc),-12(a1)", "237a", "237b 0170", "fff4", 2)]:
+        for disp, encoded in [(32767, "7fff"), (32768, "0000 8004")]:
+            pad = disp - (6 - pc)
+            layout = b".text\n %s\n .space " + str(pad).encode() + b"\ntarget: rts\n"
+            obj = compare(layout, insn % b"target")
+            opcode = head if disp == 32767 else wide
+            check(bytes.fromhex(opcode + " " + encoded + " " + tail) in obj, (insn, disp))
+        layout = b".text\ntarget:\n .space " + str(32768 - pc).encode() + b"\n %s\n rts\n"
+        for expr, expected in [(b"target", head + " 8000"), (b"target-1", wide + " ffff 7fff")]:
+            check(bytes.fromhex(expected + " " + tail) in compare(layout, insn % expr), (insn, expr))
+
+        for layout, limit, step, expected in [
+                (b".text\n %s\ntarget: rts\n", 2147483647 - (10 - pc), 1, "7fffffff"),
+                (b".text\ntarget: %s\n", -2147483648 + pc, -1, "80000000")]:
+            obj = compare(layout, insn % (b"target%+d" % limit))
+            check(bytes.fromhex(wide + " " + expected + " " + tail) in obj, (insn, limit))
+            bad = insn % (b"target%+d" % (limit + step))
+            msg = assemble(enabled, layout % (b'.opforge "%s"' % bad), fail=True)
+            check("unit.s:2:" in msg and "out of range" in msg, msg)
+        for other in (b"", b".data\ntarget: .long 1\n", b".weak target\ntarget: rts\n"):
+            source = b'.text\n .opforge "%s"\n' % (insn % b"target")
+            msg = assemble(enabled, source + other, fail=True)
+            check("unit.s:2:" in msg and "same section" in msg, msg)
+    print("PASS PC-relative masks, trailing words and exact 16/32-bit limits")
 
 
 def direct(disabled, enabled, prefix):
@@ -355,6 +428,9 @@ def probe_link(gcc, flags, level, use, fixture, symbol, entry=None):
                    r"movea\.l _Pointer,a[0-7]"],
         "pcrel": [r"lea 4\+_PcFar\(pc\),a[0-7]", r"movea\.l _PcPointer\(pc\),a[0-7]",
                   r"move\.l 4\+_PcNear\(pc\),d[0-7]", r"move\.l 4\+_PcFar\(pc\),d[0-7]"],
+        "pcext": [r"movem\.l 4\+_ExtFar\(pc\),d0-d1", r"movem\.l 4\+_ExtNear\(pc\),d0-d1",
+                  r"move\.l 8\+_ExtFar\(pc\),16\(a[0-7]\)", r"move\.l 4\+_ExtNear\(pc\),20\(a[0-7]\)",
+                  r"add\.l 8\+_ExtNear\(pc\),d[0-7]"],
     }
     run(gcc, *flags, level, use, "-S", source, "-o", "external.s")
     text = Path("external.s").read_text()
@@ -394,6 +470,7 @@ def compiler(prefix, disabled, enabled):
         probe_link(gcc, flags, level, use, "memory", "_Table", "_load_element")
         probe_link(gcc, flags, level, use, "absolute", "_Cells", "_transfer")
         probe_link(gcc, flags, level, use, "pcrel", "_PcFar")
+        probe_link(gcc, flags, level, use, "pcext", "_ExtFar")
         run(gcc, *flags, level, "-c", HERE / "main.c", "-o", "main.o")
         for driver in (gcc, gxx):
             if driver == gxx and not driver.is_file():

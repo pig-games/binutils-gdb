@@ -10,7 +10,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at b8f7ef76b7fe2d1b6d82645032f73b8e266783de. Use paths without spaces.
+worktree at e6174bd1954496d1921a35f482fcc2da39bdffd2. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -106,8 +106,8 @@ be shortened by GAS. Indexed addressing, arithmetic in displacements,
 numeric absolute addresses and branches inside .opforge are excluded.
 The extension also accepts one bare symbol or symbolic immediate source
 when the package supplies exactly one absolute 32-bit field. Explicit
-PC-relative sources require a definition in the same
-section as described below. Keep all labels and directives outside the quotes.
+PC-relative operands require a definition in the same section as described
+below. Keep all labels and directives outside the quotes.
 See documentation/libopforge-c-api.md in opForge for the exact API contract.
 
 Fixed addressing
@@ -294,8 +294,8 @@ Run in a fresh directory. The caller checks both copies, the sum of the
 two values and the untouched neighbors. Expect exit 0 and exactly
 11 22 33 44 55 66 77 88 66 88 AA CC in output.bin.
 
-Same-section PC-relative sources
---------------------------------
+Same-section PC-relative operands
+---------------------------------
 
 Assemble with -m68080 and inspect with m68k-amigaos-objdump -dr.
 
@@ -304,31 +304,45 @@ Assemble with -m68080 and inspect with m68k-amigaos-objdump -dr.
     .opforge "lea _X(pc),a0"
     .opforge "move.l _X+4(pc),d0"
     .opforge "movea.l _Ptr(pc),a1"
+    .opforge "movem.l _X(pc),d0-d1"
+    subq.l #8,sp
+    .opforge "move.l _X+4(pc),4(sp)"
+    addq.l #8,sp
     rts
 _X: .long 1,2
 _Ptr: .long _X
 
-The three instructions occupy four bytes each. Insert .space 33000
-before _X and all three grow to eight bytes. The same signed byte offsets
-and aliases as above apply. GCC can supply a memory symbol through "m",
-as in pcrel.c. This requires a known text-section object in the same
-assembly unit. A typical C global in .data needs the ABS32 forms instead.
+The first three .opforge instructions occupy four bytes each. MOVEM and
+the MOVE to the stack occupy six each. Insert .space 33000 before _X and
+each grows by four bytes. The same signed byte addends and aliases as
+above apply. GCC can supply a memory symbol through "m", as in pcrel.c.
+This requires a known text-section object in the same assembly unit.
+A typical C global in .data needs the ABS32 forms instead.
 
-The opForge relaxable fragment API supplies a d16(PC) template, symbol
-and signed addend. GAS interns the symbol and uses its normal PCREL1632
-relaxation. Both forms measure the displacement from instruction start
-plus two. The long form has a 0170 extension before the displacement,
-so GAS adjusts the PC base by two relative to the field. After layout,
-GAS checks the signed 16-bit or 32-bit range before encoding the fixup.
-The host can resolve forward and backward references without an import.
+Use X(pc) as the first or sole operand with a supported effective address.
+Examples include MOVE, MOVEA, MOVEM, LEA, PEA, JMP, JSR, arithmetic,
+logical operations, comparisons and TST. MOVEM accepts a single register
+or a range. The package also supports the 68080 unary CLR and NOT forms.
+The latter two use vasm reference bytes in check.py.
+
+The opForge relaxable fragment API supplies a mode 7.2 template, byte
+offset, symbol and signed addend. GAS interns the symbol, keeps the fixed
+prefix, uses its normal PCREL1632 relaxation for the field and appends any
+remaining bytes. A MOVEM mask moves the PC base to byte 4. A trailing
+MOVE destination word leaves it at byte 2. After relaxation, GAS checks
+symbol + addend - (instruction address + offset) against the final signed
+16-bit or 32-bit range. The long form uses mode 7.3 and inserts 0170 at
+the original PC base. Its displacement starts two bytes later. A trailing
+word moves with the widened field. No import is needed.
 
 Undefined, weak, absolute and cross-section targets are rejected. The
 tested Apollo linker reported out-of-range text-to-data relocations yet
 returned success. Forced widths are also excluded. The stock assembler
 silently truncated a forced word displacement in the distant case. The
-same-section rule applies only to .opforge PC-relative sources. Ordinary
+same-section rule applies only to .opforge PC-relative operands. Ordinary
 GAS, ABS32 references, and GAS branches retain their existing behavior.
-Indexed sources, PC-relative stores and .opforge branches are unsupported.
+Indexed sources, two symbolic fields, PC-relative destinations in a
+two-operand instruction and .opforge branches are unsupported.
 
 Build the probe twice, once at -O0 and once at -O2.
 
@@ -339,6 +353,22 @@ Build the probe twice, once at -O0 and once at -O2.
 Run in a fresh directory. The caller checks the distant address and a
 pointer loaded from nearby storage, then verifies a longword read from
 each distance. Expect exit 0 and 11 22 33 44 55 66 77 88 in output.bin.
+
+For the register mask and destination displacement cases, build at both
+levels with the same flags and run in a separate directory.
+
+    "$cc" $flags -B"$work/with/bin/" -c "$examples/pcext.c" -o pcext.o
+    "$cc" $flags -c "$examples/pcext-main.c" -o pcext-main.o
+    "$cc" $flags pcext-main.o pcext.o -o pcext-probe
+
+The C probe names both MOVEM outputs and uses %c with "i" for address
+constants. The memory operands describe each read and write to GCC.
+Keep the fixed-offset stores before the C stores. With the reverse order,
+Apollo GCC 6.5.0b at -O2 advanced the base via (a0)+ before using 16(a0)
+and 20(a0). Both assemblers produced identical code but the original
+probe failed its data check under FS-UAE. The current probe checks both
+ends of the buffer, all six results and the sum. Expect exit 0 and the
+28 bytes listed under PC-relative extension results.
 
 AMMX encoding
 -------------
@@ -535,6 +565,31 @@ downloaded artifact digests. All four runs returned zero and logged
 "absolute matched, values=11223344 55667788 6688aacc". Hardware execution
 covered the two MOVEs, MOVEM and ADD.L in the probe. The other instruction
 families were checked by comparing Hunk objects.
+
+PC-relative extension results, 2026-12-30
+-----------------------------------------
+
+The complete pcext.c debug objects and executables matched ordinary
+Apollo GAS byte for byte at -O0 and -O2. At each level FS-UAE ran the
+68080 object with a 68040 caller and link. The physical A6000 (Exec 51.3)
+used -m68080 for both C files and the link.
+
+    Level   AmigaCtl job       Exit   Sum
+    -O0     0000003700000401     0    6182A3C4
+    -O2     0000003700000408     0    6182A3C4
+
+All four runs returned zero, logged "PC extensions matched, sum=6182a3c4"
+and wrote the same seven big-endian longwords to output.bin.
+
+    11223344 55667788 10203040 50607080 55667788 10203040 6182A3C4
+
+The host verified fresh guest start and completion markers, AmigaCtl
+job IDs, fixture digests, exit codes and both returned artifact digests.
+Execution covered near and distant MOVEM.L and MOVE.L, plus a nearby
+ADD.L. The board owner identified the A6000 as running the latest Apollo
+core at test time, with 128-bit-only AMMX and new FPU instructions.
+AmigaCtl reported FPGA without a core build number. This integer probe
+does not qualify AMMX, the FPU or other core revisions.
 
 Toolchain baseline
 ------------------
