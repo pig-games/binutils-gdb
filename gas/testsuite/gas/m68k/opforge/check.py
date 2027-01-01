@@ -606,14 +606,68 @@ def inline_scope(stock, enabled):
         check(".opforge at instruction column" in error, error)
         error = assemble(enabled, body + app(b"\tbra _Missing\n"), fail=True, options=mode)
         check("same section" in error, error)
-    # The same C "m" constraint can become memory-indirect after GCC
-    # optimization. Strict mode must not guess at the pointer indirection.
-    indirect = head + app(b"\tmove.l ([4,sp],4),d0\n") + tail
-    error = assemble(enabled, indirect, options=INLINE, fail=True)
-    check(error.count("Error:") == 1 and "--opforge-inline" in error and "([4,sp],4)" in error, error)
-    check(assemble(enabled, indirect, options=INLINE_MIXED) == assemble(stock, indirect),
-          "indirect memory fallback")
     print("PASS inline-only scope, compiler instructions, nested input and labels across blocks")
+
+
+def memory_indirect(stock, enabled):
+    head = (b"#NO_APP\n\t.text\n\t.globl before,after\n\tpea 2.w\n"
+            b"\tjne after\nbefore:\n#APP\n")
+    tail = b"#NO_APP\nafter:\n\trts\n"
+    # Native GAS controls the outer branch, symbol positions and debug layout.
+    # Include two extensions in one MOVE and independent displacement widths.
+    body = [
+        b"move.l ([4,sp],4),d0", b"move.l d0,([4,sp],8)", b"add.l ([8,sp]),d0",
+        b"not.l ([4,sp],-4)", b"addq.l #1,([4,sp],-4)",
+        b"move.l ([8,sp],8),([4,sp],4)", b"move.l ([4,sp],d0.l*4),d0",
+        b"move.l ([sp,d0.l*4],8),d0", b"move.l ([-8,a5,d0.l*4],8),d0",
+        b"move.l ([sp,d0.l*4],8),([4,a3],d1.l*2,-8)", b"move.l ([a0,d0.l*4]),d0",
+        b"move.b ([a0]),d3", b"move.w ([0,a1],0),d7",
+        b"move.l ([-32768,a2],32767),d1", b"move.l d2,([32768,a3],-32769)",
+        b"move.l ([-2147483648,a4],2147483647),d4", b"move.l ([8,a5],4),a2",
+        b"or.b ([-4,a6],a3.w*2,-8),d2", b"sub.w d2,([4,a7],d3.l*8,32768)",
+    ]
+    source = head + b"".join(b"\t%s\n" % s for s in body) + tail
+    expected = assemble(stock, source)
+    check(not expected[1] and bytes.fromhex("2037 0162 0004 0004 2f80 0162 0004 0008"
+                                           " d0b7 0161 0008") in expected[0], expected)
+    for mode in ((), INLINE, INLINE_MIXED):
+        check(assemble(enabled, source, options=mode) == expected, ("memory-indirect", mode))
+    quoted = head + b"".join(b'\t.opforge "%s"\n' % s for s in body) + tail
+    check(assemble(enabled, quoted) == expected, "quoted memory-indirect")
+
+    # Four long displacements make a 22-byte MOVE. GAS must account for
+    # every byte when relaxing the inline branch at the signed byte limit.
+    longest = (b"\tmove.l ([-2147483648,sp,d1.w*8],2147483647),"
+               b"([2147483647,a1],sp.l*2,-2147483648)\n")
+    for pad, prefix in ((104, "667e"), (106, "6600 0082")):
+        block = (b"#NO_APP\n\t.text\n#APP\n\tbne after\n" + longest
+                 + b"#NO_APP\n\t.space %d\nafter:\n\trts\n" % pad)
+        expected = assemble(stock, block.replace(b"bne", b"jne"))
+        check(bytes.fromhex(prefix + " 23b7 1733") in expected[0], (pad, expected))
+        check(assemble(enabled, block, options=INLINE) == expected, ("longest MOVE", pad))
+
+    # Prove opForge handled the same instruction even in mixed mode. GAS
+    # shortens the other operand's 0(a0) unless forced to keep the word.
+    both = head + b"\tmove.l ([4,sp]),0(a0)\n\tmove.l 0(a0),([4,sp])\n" + tail
+    wide = assemble(stock, both.replace(b"0(a0)", b"0.w(a0)"))
+    check(wide != assemble(stock, both), "zero-displacement controls must differ")
+    for mode in (INLINE, INLINE_MIXED):
+        check(assemble(enabled, both, options=mode) == wide, ("memory-indirect route", mode))
+
+    # No guessing at index width, no hidden symbol or PC, no partial object.
+    for operand in (b"([4,sp],d0)", b"([4,sp],d0.l*3)", b"([4,sp,d1.l*4],d2.l)",
+                    b"([sp,d0])", b"([sp,d0.l*0])", b"([4,pc,d0.l])",
+                    b"([before,sp])", b"([4,sp],_offset)", b"([4,pc])",
+                    b"([4,d1])", b"([4,sp],)", b"(([4,sp]),4)", b"([2147483648,a0])",
+                    b"([4,a0],-2147483649)", b"([4,sp],d0.l*2*4)"):
+        bad = head + b"\tmove.l %s,d0\n" % operand + tail
+        error = assemble(enabled, bad, options=INLINE, fail=True)
+        check(error.count("Error:") == 1 and "--opforge-inline" in error
+              and operand.decode() in error, error)
+    native = head + b"\tmove.l ([4,sp],d0),d1\n" + tail
+    check(assemble(enabled, native, options=INLINE_MIXED) == assemble(stock, native),
+          "indirect memory fallback")
+    print("PASS strict inline memory indirection, independent extensions and opt-in fallback")
 
 
 def multiline_block(stock, enabled):
@@ -721,6 +775,7 @@ def direct(disabled, enabled, prefix):
     integer_branches(stock, enabled)
     unquoted(stock, disabled, enabled)
     inline_scope(stock, enabled)
+    memory_indirect(stock, enabled)
     multiline_block(stock, enabled)
 
 
@@ -840,6 +895,40 @@ def multiline_c(gcc, flags, level, use):
     print(f"PASS {level} multiline C inline assembly, local label and per-instruction fallback")
 
 
+def indirect_c(gcc, flags, level, use):
+    source = HERE / "indirect.c"
+    for frame, base, first, second in (("-fomit-frame-pointer", "sp", 4, 8),
+                                        ("-fno-omit-frame-pointer", "a5", 8, 12)):
+        args = [gcc, *flags, level, frame]
+        run(*args, "-S", source, "-o", "indirect.s")
+        text = Path("indirect.s").read_text()
+        blocks = "\n".join(re.findall(r"^#APP\n(.*?)^#NO_APP", text, re.M | re.S))
+        p, q = f"[{first},{base}]", f"[{second},{base}]"
+        check(".opforge" not in text and f"add.l ({q})," in blocks, (frame, blocks))
+        if level == "-O2":
+            for value in (f"move.l ({p},4),", f",({p},8)", f"not.l ({p},-4)",
+                          f"addq.l #1,({p},-4)", f"move.l ({q},8),({p},4)"):
+                check(value in blocks, (value, blocks))
+            check(re.search(re.escape(f"move.l ({p},") + r"d[0-7]\.l\*4\),", blocks), blocks)
+            table = "sp" if base == "sp" else "-8,a5"
+            check(re.search(re.escape(f"move.l ([{table},") + r"d[0-7]\.l\*4\],8\),", blocks),
+                  blocks)
+        else:
+            check(re.search(r"move\.l \(a[0-7]\),d[0-7]", blocks), blocks)
+
+        def build(*options):
+            run(*args, *options, "-c", source, "-o", "indirect.o")
+            run(*args, *options, "-c", HERE / "indirect-main.c", "-o", "indirect-main.o")
+            run(*args, "indirect-main.o", "indirect.o", "-o", "indirect")
+            return tuple(Path(name).read_bytes() for name in
+                         ("indirect.o", "indirect-main.o", "indirect"))
+
+        reference = build()
+        check(build(use, GCC_INLINE) == reference,
+              f"strict memory operands, C caller or executable mismatch at {level} {frame}")
+    print(f"PASS {level} GCC m, =m and +m inline operands with and without a frame pointer")
+
+
 def compiler(prefix, disabled, enabled):
     gcc = prefix / "bin/m68k-amigaos-gcc"
     gxx = prefix / "bin/m68k-amigaos-g++"
@@ -851,6 +940,7 @@ def compiler(prefix, disabled, enabled):
     for level in ("-O0", "-O2"):
         plain_c(gcc, flags, level, use, enabled)
         multiline_c(gcc, flags, level, use)
+        indirect_c(gcc, flags, level, use)
         probe_link(gcc, flags, level, use, "fixed", "_transform")
         probe_link(gcc, flags, level, use, "external", "_External", "_address")
         probe_link(gcc, flags, level, use, "addends", "_Table", "_second")

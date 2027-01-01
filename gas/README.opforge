@@ -12,7 +12,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at ff7c5375f5a1cd5babff7b040b8fa6ef2bef2ba8. Use paths without spaces.
+worktree at 19a436bdc2bba416f1a830abd37e65a037f40185. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -35,8 +35,8 @@ complete Hunk objects and diagnostics and check instruction encodings,
 exported symbol offsets, absolute relocations before and after extension
 words, signed addends, odd-address warnings, integer branches at all three
 widths, cascading relaxation, signed range limits, invalid inputs, strict
-and mixed assembly, inline scope across nested inputs and branches, and
-rejection of the extension in the disabled build.
+and mixed assembly, inline scope across nested inputs and branches, fixed
+memory-indirect addressing and rejection of the extension in the disabled build.
 
 With the Apollo SDK installed, run the full suite from the same directory.
 It uses the SDK assembler as an independent reference, checks labels with
@@ -200,12 +200,58 @@ and memory effects. The inline example exercises +d, d, i and a, including a
 memory clobber on the store. A C++-enabled Apollo installation can compile
 the same example with m68k-amigaos-g++. The test reports a skip if absent.
 
-GCC chooses the effective address for an "m" operand. That choice can vary
-with optimization. For example, a pointer access can become ([4,sp],4)
-inside the asm block. The current fragment API rejects this memory-indirect
-form. Use an "a" constraint with (%[ptr]) for a register-based access,
-describe the memory effects, or enable fallback for GAS addressing modes.
-Use "+a" for an address changed by postincrement or predecrement.
+Memory constraints in inline assembly
+-------------------------------------
+
+Let GCC supply the complete address. Use "m" for a read, "=m" for a
+write and "+m" when the block reads and changes the same memory. Do not
+add parentheses to the substituted operand. For example, indirect.c uses
+
+    unsigned read_next(const unsigned *p)
+    {
+        unsigned value;
+        __asm__ volatile ("move.l %[src],%[value]"
+                          : [value] "=d" (value) : [src] "m" (p[1]) : "cc");
+        return value;
+    }
+
+Apollo GCC emits move.l (a0),d0 at -O0 and move.l ([4,sp],4),d0 at -O2
+with the project flags. The optimized instruction fetches a pointer at
+sp + 4 and reads the longword at that pointer plus 4. Both work with
+strict -Wa,--opforge-inline. An "a" constraint is still useful for a
+register you address explicitly. Use "+a" if the instruction changes it.
+
+For ([bd,An],od) use A0-A7 or SP. Omit a displacement with its comma, as
+in ([8,sp]) or ([a0],4). Zero and omitted fields use the null displacement.
+Other signed literals independently select a word or long, up to 32 bits.
+Both sides of a scalar MOVE can use memory indirection.
+
+An index uses D0-D7, A0-A7 or SP with .W or .L and an optional scale of
+1, 2, 4 or 8. Its position determines when the index applies.
+
+    ([sp,d0.l*4],8)    Select a pointer in a table, then add 8.
+    ([4,sp],d0.l*4)    Read a pointer at sp + 4, then index its array.
+
+Strict mode rejects an unsized index because Apollo GAS and opForge have
+different default index widths. It also rejects indexes on both sides of
+the same bracket and memory-indirect instructions that depend on a symbol
+or the PC. Use the existing opt-in fallback for unsupported GAS forms.
+
+Use the variables and working directory from the plain.c example. Try
+-O0 and -O2 with -fomit-frame-pointer and -fno-omit-frame-pointer in flags.
+
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline \
+        -c "$examples/indirect.c" -o indirect.o
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline \
+        -c "$examples/indirect-main.c" -o indirect-main.o
+    "$cc" $flags indirect-main.o indirect.o -o indirect
+
+Run in a fresh directory. Expect exit 0 and the following console line.
+
+    indirect 42 55667788 11223344 fffffff9 aabbccdd c0decafe
+
+The caller also writes six big-endian longwords to output.bin. Define
+CONSOLE_ONLY when compiling the caller to skip file output.
 
 Instruction contract
 --------------------
@@ -218,13 +264,14 @@ The handler rejects backslashes before GAS can normalize them. An optional
 scrubber marker distinguishes a real closing quote from a synthetic one at
 EOF, preserving GAS recovery for ordinary strings and nested inputs.
 
-The 68080 package checks the mnemonic, size and operand combination.
+opForge checks the mnemonic, size and operand combination.
 For fixed instructions use no operands, D0-D7, A0-A7, SP, (An), (An)+,
--(An) or a signed literal displacement from An or SP (-32768 to 32767).
+-(An), a signed literal displacement from An or SP (-32768 to 32767),
+or the fixed scalar pointer forms above.
 Fixed 128-bit AMMX instructions can also use V0-V31 directly. Vector
 operands cannot be combined with symbolic fixups.
 Use moveq, addq or subq for literal immediates. Other immediate forms can
-be shortened by GAS. Indexed addressing, arithmetic in displacements,
+be shortened by GAS. Other indexed addressing, arithmetic in displacements,
 and numeric absolute addresses are excluded.
 The extension also accepts one bare symbol or symbolic immediate source
 when the package supplies exactly one absolute 32-bit field. Explicit
@@ -880,6 +927,27 @@ fresh start and completion markers, zero exits, console text and expected
 output files. The 128-bit inline-ammx.c builds matched the fixed vector
 words above in the debug objects and executables. No vector instructions
 ran in FS-UAE. Physical execution of those builds remains unverified.
+
+Inline memory constraint results, 2027-01-01
+--------------------------------------------
+
+Apollo GCC 6.5.0b compiled indirect.c with -Wa,--opforge-inline at -O0 and
+-O2, with and without a frame pointer. The observed bases were A5 and SP.
+The optimized blocks included a memory-to-memory MOVE, a negative
+displacement in a multiline read-modify-write block and scaled indexes
+both before and after a pointer fetch. At each setting, the 68080 probe,
+C caller and linked executable matched the installed Apollo GAS controls
+byte for byte.
+
+For FS-UAE the probe retained -m68080 and the caller and link used -m68040.
+All four executables matched their controls and ran on the emulated 68040.
+The host verified fresh start and completion markers, exit 0, the console
+line above and all 24 bytes in output.bin.
+
+    0000002A 55667788 11223344 FFFFFFF9 AABBCCDD C0DECAFE
+
+These runs cover the scalar instructions in indirect.c. Execution on a
+physical A6000 remains unverified for this probe.
 
 Toolchain baseline
 ------------------
