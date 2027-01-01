@@ -129,6 +129,34 @@ legal PC-relative alternative, GAS can shorten it, preserving register
 masks and destination displacements. Distant targets, imports and writable
 destinations keep absolute fields. Use .opforge for a fixed ABS32 field.
 
+Multiline inline assembly
+-------------------------
+
+multiline.c keeps five instructions and a local label in one extended
+asm block. GCC substitutes the named operands and gives every .Ldone%=
+in that block the same unique suffix. GAS binds the label and relaxes
+both forward branches. The default probe uses addq.l #2 in strict mode.
+Define GAS_ADD to use add.l #2 instead. This form needs the fallback
+switch and only that instruction falls back inside the block.
+
+Use the variables and working directory from the plain.c example. Build
+the caller with the stock tools and repeat with -O0 in place of -O2.
+
+    "$cc" $flags -c "$examples/multiline-main.c" -o multiline-main.o
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge \
+        -c "$examples/multiline.c" -o strict.o
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge,--opforge-gas-fallback \
+        -DGAS_ADD -c "$examples/multiline.c" -o mixed.o
+    "$cc" $flags multiline-main.o strict.o -o multiline-strict
+    "$cc" $flags multiline-main.o mixed.o -o multiline-mixed
+
+The two executables match byte for byte. HUNK_UNIT records the object
+filename, so check.py reuses the same name when comparing whole objects.
+Run each program in a fresh directory. Expect "multiline 42 0 ffffffff",
+exit 0 and three big-endian words in output.bin. Define CONSOLE_ONLY
+when compiling the caller to skip file output. For FS-UAE use -m68040
+for the caller and link only, keeping both -m68080 probe objects.
+
 Selecting individual instructions
 ---------------------------------
 
@@ -752,8 +780,29 @@ printed "40 + 2 = 42". An earlier attempt with a 68080 caller stalled.
 That caller contained cmpiw.l, also present in the SDK reference. Keep
 the caller and link targeted to the emulated CPU for this check.
 
-These runs cover scalar code in FS-UAE. No new A6000 or AMMX execution
-is claimed for the unquoted modes.
+Multiline inline assembly results, 2027-01-01
+---------------------------------------------
+
+Apollo GCC 6.5.0b used binutils 5c0e56a2 and opForge a534d3ea. At both
+levels strict mode rejected add.l #2 with one diagnostic. The successful
+strict and fallback builds matched complete stock GAS debug objects and
+executables using jeq and jne for automatic branch sizing. Stock beq and
+bne use word displacements here. Both opForge builds used short branches
+around the middle instruction, producing D081 6706 5480 6602 70FF.
+
+    Level   Mode       AmigaCtl job       Exit   Result words
+    -O0     strict     0000006c000000c0     0    0000002A 00000000 FFFFFFFF
+    -O0     fallback   0000006c000000c7     0    0000002A 00000000 FFFFFFFF
+    -O2     strict     0000006c000000ce     0    0000002A 00000000 FFFFFFFF
+    -O2     fallback   0000006c000000d5     0    0000002A 00000000 FFFFFFFF
+
+The physical A6000 (Exec 51.3) used -m68080 throughout. The host verified
+four distinct AmigaCtl jobs, fixture digests, exit codes, logs and all 12
+output bytes. FS-UAE 3.1.66 ran the same probe objects on an emulated
+68040 with both console-only and file-writing callers. All eight guest
+runs had fresh start and completion markers, returned zero and printed
+the expected line. All four binary outputs matched the hardware results.
+The three calls exercised BNE taken, BEQ taken and fallthrough to MOVEQ.
 
 Toolchain baseline
 ------------------

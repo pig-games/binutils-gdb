@@ -517,6 +517,22 @@ def unquoted(stock, disabled, enabled):
     print("PASS strict unquoted opForge, explicit GAS fallback, syntax and layout safeguards")
 
 
+def multiline_block(stock, enabled):
+    # Exercise the GCC block even on hosts without the Apollo SDK. One
+    # fallback must leave both surrounding branches eligible for relaxation.
+    block = (b".text\n#APP\n add.l d1,d0\n beq .Ldone7\n add.l #2,d0\n"
+             b" bne .Ldone7\n moveq #-1,d0\n.Ldone7:\n#NO_APP\n")
+    control = assemble(stock, block.replace(b"beq ", b"jeq ").replace(b"bne ", b"jne "))
+    check(bytes.fromhex("d081 6706 5480 6602 70ff") in control[0] and not control[1], control)
+    check(assemble(stock, block)[0] != control[0], "expected word branches from stock GAS")
+    error = assemble(enabled, block, options=STRICT, fail=True)
+    check(error.count("Error:") == 1 and "add.l #2" in error, error)
+    check(assemble(enabled, block, options=MIXED) == control, "fallback inside inline block")
+    strict = block.replace(b"add.l #2", b"addq.l #2")
+    check(assemble(enabled, strict, options=STRICT) == control, "strict inline block")
+    print("PASS multiline inline block, strict rejection and short branches around GAS fallback")
+
+
 def direct(disabled, enabled, prefix):
     stock = prefix / "m68k-amigaos/bin/as" if prefix else disabled
     source = (HERE / "direct.s").read_bytes()
@@ -594,6 +610,7 @@ def direct(disabled, enabled, prefix):
     pc_relative(stock, enabled)
     integer_branches(stock, enabled)
     unquoted(stock, disabled, enabled)
+    multiline_block(stock, enabled)
 
 
 def probe_link(gcc, flags, level, use, fixture, symbol, entry=None):
@@ -672,6 +689,31 @@ def plain_c(gcc, flags, level, use, enabled):
     print(f"PASS {level} plain C inline assembly, strict rejection and opt-in GAS fallback")
 
 
+def multiline_c(gcc, flags, level, use):
+    args = [gcc, *flags, level]
+    source = HERE / "multiline.c"
+    run(*args, "-c", HERE / "multiline-main.c", "-o", "multiline-main.o")
+    run(*args, "-DGAS_ADD", "-S", source, "-o", "multiline.s")
+    text = Path("multiline.s").read_text()
+    labels = re.findall(r"\.Ldone[0-9]+", text)
+    check(text.count("#APP") == 1 and ".opforge" not in text and "add.l #2" in text
+          and len(labels) == 3 and len(set(labels)) == 1, text)
+    error = run(*args, use, GCC_STRICT, "-DGAS_ADD", "-c", source, "-o", "rejected.o", fail=True)
+    check(error.count("Error:") == 1 and "--opforge" in error and "add.l #2" in error
+          and not Path("rejected.o").exists(), error)
+
+    def build(*options):
+        run(*args, *options, "-c", source, "-o", "multiline.o")
+        run(*args, "multiline-main.o", "multiline.o", "-o", "multiline")
+        return Path("multiline.o").read_bytes(), Path("multiline").read_bytes()
+
+    reference = build("-DGAS_REFERENCE")
+    check(build("-DGAS_REFERENCE", "-DGAS_ADD") == reference, f"stock ADD controls at {level}")
+    check(build(use, GCC_STRICT) == reference, f"strict multiline mismatch at {level}")
+    check(build(use, GCC_MIXED, "-DGAS_ADD") == reference, f"multiline fallback mismatch at {level}")
+    print(f"PASS {level} multiline C inline assembly, local label and per-instruction fallback")
+
+
 def compiler(prefix, disabled, enabled):
     gcc = prefix / "bin/m68k-amigaos-gcc"
     gxx = prefix / "bin/m68k-amigaos-g++"
@@ -682,6 +724,7 @@ def compiler(prefix, disabled, enabled):
     use = "-B" + str(enabled.parent) + "/"
     for level in ("-O0", "-O2"):
         plain_c(gcc, flags, level, use, enabled)
+        multiline_c(gcc, flags, level, use)
         probe_link(gcc, flags, level, use, "fixed", "_transform")
         probe_link(gcc, flags, level, use, "external", "_External", "_address")
         probe_link(gcc, flags, level, use, "addends", "_Table", "_second")
