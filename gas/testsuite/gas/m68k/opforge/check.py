@@ -14,6 +14,9 @@ STRICT = ("--opforge",)
 MIXED = ("--opforge", "--opforge-gas-fallback")
 GCC_STRICT = "-Wa," + ",".join(STRICT)
 GCC_MIXED = "-Wa," + ",".join(MIXED)
+# Two VMOVE16 loads, VADD.B V0,V1,V2 and a VMOVE16 store. The add alone
+# shares its words with a retired 64-bit instruction.
+AMMX_ADD = bytes.fromhex("0ed8 5400 0ed8 5401 fe00 1210 0ec2 5410")
 
 
 def run(*args, fail=False):
@@ -70,13 +73,16 @@ def fixed_addresses(stock, enabled):
     check(bytes.fromhex("6600 0082 2f68 7fff 8000") in compare(both), "word branch")
     check(bytes.fromhex("66ff 0000 8002 2f68 7fff 8000") in compare(both, 32760), "long branch")
 
-    # Apollo SDK vasm 2.0g -m68080 -m68881 (PSUBB spelling). Stock GAS
-    # lacks these extensions or uses different long multiply extension bits.
-    instructions = (b"psub.b d0,d1,d2", b"store d1,(a0)+", b"and.l a1,d0", b"or.w sp,d0",
-                    b"muls.l d1,d2", b"mulu.l d1,d2", b"clr.l a1")
+    # Single-result long multiply reserves the low six extension bits.
+    check(bytes.fromhex("4c01 2800") in compare(b"muls.l d1,d2"), "signed long multiply")
+    check(bytes.fromhex("4c01 2000") in compare(b"mulu.l d1,d2"), "unsigned long multiply")
+
+    # Apollo extensions without a stock GAS reference. Include both V banks.
+    instructions = (b"vsub.b v0,v1,v2", b"storemask v1,d0,(a0)+", b"vand (a2)+,v17,v31",
+                    b"and.l a1,d0", b"or.w sp,d0", b"clr.l a1")
     body = b"".join(b' .opforge "%s"\n' % insn for insn in instructions)
     obj, warnings = assemble(enabled, b".text\n" + body + b" rts\n")
-    code = bytes.fromhex("fe00 1212 fe18 1004 c089 804f 4c01 2802 4c01 2002 4289 4e75")
+    code = bytes.fromhex("fe00 1212 fe18 1004 feda 1f08 c089 804f 4289 4e75")
     check(not warnings and code in obj, "Apollo fixed instruction encodings")
 
     for instruction in (b"move.l 32768(a0),d1", b"move.l d1,-32769(sp)", b"move.l 4+2(a0),d1",
@@ -84,7 +90,8 @@ def fixed_addresses(stock, enabled):
                         b"move.l 4(a0,d0),d1", b"move.l (d0)+,d1", b"move.l -(a0)+,d1",
                         b"move.l d0,4(a1)+", b"move.l (pc)+,d1", b"lea (a0)+,a1",
                         b"addq.l #9,(a0)+", b"move.l #0,(a0)+", b"swap a0", b"rts d0",
-                        b"bne.s d0", b"dbra.l d0,d1", b"fbne.w d0"):
+                        b"bne.s d0", b"dbra.l d0,d1", b"fbne.w d0",
+                        b"vadd.b d0,d1,d2", b"vadd.b v32,v1,v2", b"vmove16 _External,v0"):
         messages = assemble(enabled, b'.text\nhere: .opforge "%s"\n' % instruction, fail=True)
         check("unit.s:2:" in messages, (instruction, messages))
     print("PASS fixed register and memory forms, displacement limits and layout independence")
@@ -446,13 +453,13 @@ def unquoted(stock, disabled, enabled):
     error = run(enabled, "-m68080", MIXED[1], "-o", "bad.o", "unit.s", fail=True)
     check("requires --opforge" in error and not Path("bad.o").exists(), error)
 
-    # Neither a bare PADD.B nor the retained zero displacement can be
+    # Neither a bare VADD.B nor the retained zero displacement can be
     # reproduced by trying the native assembler first.
     plain = (b".text\n.globl before,after\nbefore: add.l d1,d0\n"
-             b" PADD.B d0,d1,d2\n move.l 0(a0),d0\n bne .L012\n nop\n.L012:\n"
+             b" VADD.B v0,v1,v2\n move.l 0(a0),d0\n bne .L012\n nop\n.L012:\n"
              b" lea after(pc),a0\n move.l #_A0b+4,d1\nafter: rts\n")
     quoted = (b'.text\n.globl before,after\nbefore: .opforge "add.l d1,d0"\n'
-              b' .opforge "padd.b d0,d1,d2"\n .opforge "move.l 0(a0),d0"\n'
+              b' .opforge "vadd.b v0,v1,v2"\n .opforge "move.l 0(a0),d0"\n'
               b' .opforge "bne .L012"\n nop\n.L012:\n .opforge "lea after(pc),a0"\n'
               b' .opforge "move.l #_A0b+4,d1"\nafter: rts\n')
     expected = assemble(enabled, quoted)
@@ -601,8 +608,18 @@ def direct(disabled, enabled, prefix):
     assemble(enabled, b'.include "child.s"\n .opforge "nop', fail=True)
     Path("child.s").write_text(' .opforge "nop')
     assemble(enabled, b'.include "child.s"\n .opforge "nop"\n', fail=True)
-    ammx, warnings = assemble(enabled, (HERE / "ammx.s").read_bytes())
-    check(not warnings and bytes.fromhex("fe00 1210 4e75") in ammx, "Core 12895 PADD.B")
+    source = (HERE / "ammx.s").read_bytes()
+    ammx, warnings = assemble(enabled, source)
+    code = AMMX_ADD + bytes.fromhex("4e75 0000")  # RTS and Hunk padding
+    hunk = struct.pack(">II", 0x3e9, len(code) // 4) + code
+    check(not warnings and hunk in ammx, "128-bit AMMX code hunk")
+    plain = re.sub(rb'\.opforge "([^"]+)"', rb'\1', source)
+    check(b".opforge" not in plain and assemble(enabled, plain, options=STRICT) == (ammx, warnings),
+          "unquoted 128-bit AMMX object")
+    for old in (b"padd.b d0,d1,d2", b"psub.b d0,d1,d2", b"store d1,(a0)+"):
+        for line, options in ((b'.opforge "%s"' % old, ()), (old, STRICT)):
+            error = assemble(enabled, b".text\n " + line + b"\n", options=options, fail=True)
+            check("legacy 64-bit AMMX" in error, (line, error))
     print("PASS direct instructions, labels, diagnostics, disabled build and AMMX")
     fixed_addresses(stock, enabled)
     symbolic(stock, enabled, prefix)
@@ -768,16 +785,16 @@ def compiler(prefix, disabled, enabled):
             print(f"PASS {driver.name} {level} substitution, complete debug object and executable")
         run(gcc, *flags, level, use, "-c", HERE / "ammx.c", "-o", "ammx.o")
         quoted = Path("ammx.o").read_bytes()
-        check(bytes.fromhex("fe00 1210") in quoted, "inline PADD.B")
+        check(AMMX_ADD in quoted, "inline 128-bit vector load, add and store")
         run(gcc, *flags, level, use, GCC_STRICT, "-DPLAIN_ASM",
             "-c", HERE / "ammx.c", "-o", "ammx.o")
-        check(Path("ammx.o").read_bytes() == quoted, f"unquoted PADD.B at {level}")
+        check(Path("ammx.o").read_bytes() == quoted, f"unquoted vector block at {level}")
         run(gcc, *flags, level, "-c", HERE / "fixture.c", "-o", "fixture.o")
         run(gcc, *flags, level, "fixture.o", "inline.o", "ammx.o", "-o", "probe-ammx")
         probe = Path("probe-ammx").read_bytes()
-        check(probe.startswith(bytes.fromhex("000003f3")) and bytes.fromhex("fe00 1210") in probe,
-              "expected PADD.B in linked Hunk fixture")
-        print(f"PASS {level} inline PADD.B encoding and hardware fixture link")
+        check(probe.startswith(bytes.fromhex("000003f3")) and AMMX_ADD in probe,
+              "expected 128-bit vector block in linked Hunk fixture")
+        print(f"PASS {level} inline VMOVE16 and VADD.B encoding and hardware fixture link")
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at a534d3ea2a294dbbde9926de619cc4f3de0f6f2b. Use paths without spaces.
+worktree at ff7c5375f5a1cd5babff7b040b8fa6ef2bef2ba8. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -103,7 +103,7 @@ Enable fallback on that translation unit. Link using the installed tools.
 Expect "40 + 2 = 42" and exit 0. For a direct .s file, pass --opforge
 and optionally --opforge-gas-fallback directly to as. For example,
 
-    printf '.text\n padd.b d0,d1,d2\n rts\n' > packed.s
+    printf '.text\n vadd.b v0,v1,v2\n rts\n' > packed.s
     "$work/with/bin/as" --traditional-format -m68080 --opforge -o packed.o packed.s
 
 GAS still reads labels, directives, includes, macros, comments and statement
@@ -202,6 +202,8 @@ EOF, preserving GAS recovery for ordinary strings and nested inputs.
 The 68080 package checks the mnemonic, size and operand combination.
 For fixed instructions use no operands, D0-D7, A0-A7, SP, (An), (An)+,
 -(An) or a signed literal displacement from An or SP (-32768 to 32767).
+Fixed 128-bit AMMX instructions can also use V0-V31 directly. Vector
+operands cannot be combined with symbolic fixups.
 Use moveq, addq or subq for literal immediates. Other immediate forms can
 be shortened by GAS. Indexed addressing, arithmetic in displacements,
 and numeric absolute addresses are excluded.
@@ -226,6 +228,11 @@ Each line produces one complete instruction with no relocation. GAS keeps
 track of pending code labels and relaxes surrounding branches. The package
 retains the displacement word in 0(a0). Use (a0) for the short encoding
 or 0.w(a0) in an ordinary GAS reference for the word encoding.
+
+Single-result MULS.L and MULU.L leave the low six extension bits clear.
+For D1,D2 the encodings are 4C01 2800 and 4C01 2000 respectively.
+The regression suite verifies the exact words and compares each complete
+object with the ordinary GAS reference.
 
 In ordinary GAS use jne for automatic branch sizing. With --opforge use
 bne. Without --opforge this fork aliases bne to bne.w. In a standalone
@@ -520,26 +527,38 @@ Compile and link it at both -O0 and -O2 with the flags above.
 Run in a fresh directory. Expect exit 0, "branches matched, calls=8" and
 11 22 33 44 55 66 77 88 00 00 00 08 in output.bin.
 
-AMMX encoding
--------------
+128-bit AMMX
+------------
 
-The AMMX assembly and inline probes use PADD.B D0,D1,D2. The Core 12895
-decoder lists the instruction as implemented. With the three low registers
-its words are FE00 1210. The installed disassembler does not decode that
-AMMX instruction, so the test inspects the bytes. The C probe pins existing
-D registers for this encoding check. It requires no vector allocation.
-The default main.c tests scalar instructions only.
+On entry to ammx_probe in ammx.s, A0 points to three consecutive 16-byte
+buffers. The first two hold the inputs and the third receives the result.
+The current 68080 package uses a separate vector register file.
 
-https://github.com/ApolloTeam-dev/ApolloKnowledgeBase/blob/093ea508ff65d7ce0b3e9921c5227b00823afb26/core/cpu-68080/decoder/ammx.md
+    VMOVE16 (A0)+,V0       0ED8 5400
+    VMOVE16 (A0)+,V1       0ED8 5401
+    VADD.B V0,V1,V2        FE00 1210
+    VMOVE16 V2,(A0)        0EC2 5410
+
+ammx.c keeps all four instructions in one asm block. GCC supplies the
+pointer in a data register. An explicit MOVEA.L loads A0 so the compiler
+can use ordinary data-register loads in strict mode. The block declares
+A0, condition codes and memory clobbered. GCC need not allocate V registers.
+
+The add shares its words with the retired PADD.B D0,D1,D2. The regression
+suite checks the full load/add/store sequence and requires rejection of
+the old 64-bit forms. At -O0 and -O2 it compares the complete quoted and strict
+unquoted C objects and checks the sequence in the linked executable.
 
 Hardware fixture
 ----------------
 
-Use the same Bash variables, working directory and inline.o as above. Build
-a separate executable for an AMMX-capable Apollo 68080. Repeat the whole
-compile and link sequence with -O0 in place of -O2 to test both settings.
+Use the same Bash variables and working directory as above. This executable
+requires a 68080 core with 128-bit AMMX. Repeat the whole compile and link
+sequence with -O0 in place of -O2 to test both settings.
 
-    "$cc" $flags -B"$work/with/bin/" -c "$examples/ammx.c" -o ammx.o
+    "$cc" $flags -B"$work/with/bin/" -c "$examples/inline.c" -o inline.o
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge -DPLAIN_ASM \
+        -c "$examples/ammx.c" -o ammx.o
     "$cc" $flags -c "$examples/fixture.c" -o fixture.o
     "$cc" $flags fixture.o inline.o ammx.o -o probe-ammx
 
@@ -549,21 +568,23 @@ For AmigaCtl, run python3 -B stage_fixture.py probe /absolute/path/to/probe-ammx
 from the AmigaCtl checkout. Submit its fixture digest via amiga_build under
 a trusted fixture grant. Match the job ID and digest on amiga_status and
 require a terminal success with rc 0. Retrieve the log and binary with
-amiga_result. Compare all 16 bytes with the following big-endian words.
+amiga_result. Compare all 24 bytes with the following big-endian words.
 
-    00000020 00000021 03152739 00010001
+    00000020 00000021 03152739 00010001 80000102 B3D6F91C
 
-The first pair records the store and return value of add. The last pair
-records the low four byte lanes of two PADD.B calls, including wraparound
-without carry between lanes. The upper lanes are outside this C test.
+The first pair records the store and return value of add. The last four
+words cover all 16 byte lanes of one VADD.B, including wraparound without
+carry between lanes. The output buffer starts with all bytes set to FF
+so the check also catches missing writes to lanes expected to be zero.
 A result mismatch returns 10 and file errors return 20. The host regression
 suite verifies compilation and linking only. Record the board and core
 revision separately when available.
 
-https://github.com/ApolloTeam-dev/ApolloKnowledgeBase/blob/093ea508ff65d7ce0b3e9921c5227b00823afb26/core/cpu-68080/prm/ammx/padd.md
-
 A6000 hardware results, 2026-12-27
 ----------------------------------
+
+These historical AMMX runs used the earlier 64-bit instruction set.
+The 128-bit fixture above needs separate hardware qualification.
 
 All six C probes ran on a physical Apollo A6000 and exited with code 0.
 Apollo GCC 6.5.0b compiled the C sources on macOS and the original Apollo
@@ -581,6 +602,10 @@ from inline.c to output.bin. Both stored 32 and returned 33. The combined
 runs used fixture.c and exercised PADD.B D0,D1,D2 twice. In the low 32 bits,
 01122334 plus 02030405 produced 03152739. FF00FFFE plus 01010103 produced
 00010001, confirming independent byte wraparound in the observed lanes.
+
+The decoder and arithmetic references for those 64-bit probes are
+https://github.com/ApolloTeam-dev/ApolloKnowledgeBase/blob/093ea508ff65d7ce0b3e9921c5227b00823afb26/core/cpu-68080/decoder/ammx.md
+and https://github.com/ApolloTeam-dev/ApolloKnowledgeBase/blob/093ea508ff65d7ce0b3e9921c5227b00823afb26/core/cpu-68080/prm/ammx/padd.md
 
 The two external address probes used opForge ab95ba47 and binutils
 4beabed8. Each executable matched its ordinary Apollo GAS reference byte
