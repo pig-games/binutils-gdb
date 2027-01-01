@@ -1258,11 +1258,35 @@ do_scrub_chars (size_t (*get) (char *, size_t), char *tostart, size_t tolen)
 
 	      startch = ch;
 
-	      do
+	      ch = GET ();
+#ifdef tc_preserve_app
+	      /* Verbose compiler output lacks the initial #NO_APP.  Keep
+		 exact marker lines for the reader, even across buffers.
+		 The scrubber runs ahead and must not change scope here.  */
+	      if (tc_preserve_app && state == 0 && startch == '#'
+		  && (ch == 'A' || ch == 'N'))
 		{
-		  ch = GET ();
+		  const char *marker = ch == 'A' ? "#APP" : "#NO_APP";
+		  const char *p = marker + 1;
+		  while (*p && ch == *p)
+		    {
+		      ++p;
+		      ch = GET ();
+		    }
+		  if (!*p && ch == '\n')
+		    {
+		      UNGET (ch);
+		      out_string = marker;
+		      old_state = 0;
+		      state = -1;
+		      break;
+		    }
+		  /* A partial match is still a comment, never a cpp line.  */
+		  startch = 0;
 		}
-	      while (ch != EOF && IS_WHITESPACE (ch));
+#endif
+	      while (ch != EOF && IS_WHITESPACE (ch))
+		ch = GET ();
 
 	      if (ch == EOF)
 		{

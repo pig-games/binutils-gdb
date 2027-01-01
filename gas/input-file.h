@@ -56,6 +56,10 @@
  */
 
 char *input_file_give_next_buffer (char *where);
+#ifdef tc_preserve_app
+extern bool input_file_in_app;
+extern int preprocess;
+#endif
 char *input_file_push (void);
 size_t input_file_buffer_size (void);
 void input_file_begin (void);

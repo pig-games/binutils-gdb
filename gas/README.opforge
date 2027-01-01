@@ -2,8 +2,8 @@ Apollo GAS with opForge
 =======================
 
 Apollo GAS can pass individual 68080 instructions to opForge after GCC
-substitutes the operands. Choose ordinary inline assembly with --opforge
-or select single instructions with .opforge. GCC, the stock assembler,
+substitutes the operands. Use -Wa,--opforge-inline for C inline assembly.
+GAS handles the surrounding compiler output. GCC, the stock assembler,
 the linker and the SDK stay installed as they are. The compiler option
 -B selects a directory containing only as.
 
@@ -35,7 +35,8 @@ complete Hunk objects and diagnostics and check instruction encodings,
 exported symbol offsets, absolute relocations before and after extension
 words, signed addends, odd-address warnings, integer branches at all three
 widths, cascading relaxation, signed range limits, invalid inputs, strict
-and mixed assembly, and rejection of the extension in the disabled build.
+and mixed assembly, inline scope across nested inputs and branches, and
+rejection of the extension in the disabled build.
 
 With the Apollo SDK installed, run the full suite from the same directory.
 It uses the SDK assembler as an independent reference, checks labels with
@@ -66,14 +67,25 @@ Ordinary inline assembly from C
 The enabled assembler defaults to ordinary GAS for unquoted instructions.
 Use -Wa to forward the following options to the assembler at compile time.
 
-    GCC option                              Unquoted instructions
-    (none)                                  GAS
-    -Wa,--opforge                           opForge, error on unsupported forms
-    -Wa,--opforge,--opforge-gas-fallback    opForge first, GAS on a decline
+    GCC option                GCC asm blocks        Compiler instructions
+    (none)                    GAS                   GAS
+    -Wa,--opforge-inline      opForge               GAS
+    -Wa,--opforge             opForge               opForge
 
-The fallback switch requires --opforge. Both switches apply to the entire
-assembly input, including instructions emitted by the compiler outside
-inline assembly. The disabled build accepts neither switch.
+Choose at most one scope. Both are strict by default. To allow GAS to try
+an unsupported instruction inside an asm block, pass
+-Wa,--opforge-inline,--opforge-gas-fallback. Fallback also works with
+--opforge and requires one of the two scopes. The disabled build accepts
+none of these switches.
+
+Apollo GCC normally starts the file with #NO_APP. GAS recognizes #APP
+blocks and resumes native assembly at #NO_APP. This also works with the
+commented output of -fverbose-asm. The last block can run to EOF.
+The inline option follows those blocks, including file-level asm and asm
+goto. A block can contain several statements. A macro, repeat or include
+inherits the scope where it runs. Without a marked block the option
+leaves unquoted input to GAS. Check the markers with GCC -S when using
+another compiler. Plain .s files can use --opforge for the whole file.
 
 The complete example is in plain.c and plain-main.c. No special syntax is
 needed for the inline instruction.
@@ -87,16 +99,15 @@ needed for the inline instruction.
         return a;
     }
 
-Build the function in strict mode. Apollo GCC 6.5.0b emits instructions
-such as pea 2.w for the caller that the fragment API does not accept.
-Enable fallback on that translation unit. Link using the installed tools.
+Compile both files with the same option. Instructions such as pea 2.w in
+the caller go directly to GAS. Link using the installed tools.
 
     examples=$root/gas/testsuite/gas/m68k/opforge
     cc=$gccroot/bin/m68k-amigaos-gcc
     flags="-noixemul -O2 -m68080 -m68881 -ffast-math -fomit-frame-pointer -DREGPARM=4 -g"
     cd "$work"
-    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge -c "$examples/plain.c" -o plain.o
-    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge,--opforge-gas-fallback \
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline -c "$examples/plain.c" -o plain.o
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline \
         -c "$examples/plain-main.c" -o plain-main.o
     "$cc" $flags plain-main.o plain.o -o plain
 
@@ -121,13 +132,14 @@ them, as well as native register aliases such as fp, MRI syntax and forms
 outside the fragment contract. Use an explicit .opforge string for
 opForge-specific literal syntax.
 
-opForge takes precedence even for mnemonics GAS knows. For example,
-move.l 0(a0),d0 retains its displacement word and an unsized bne can
-relax to a byte. A bare address such as jsr local is still unsized in
-ordinary GAS source. When the GAS opcode and operand tables confirm a
-legal PC-relative alternative, GAS can shorten it, preserving register
-masks and destination displacements. Distant targets, imports and writable
-destinations keep absolute fields. Use .opforge for a fixed ABS32 field.
+Inside the selected scope opForge takes precedence even for mnemonics
+GAS knows. For example, move.l 0(a0),d0 retains its displacement word
+and an unsized bne can relax to a byte. A bare address such as jsr local
+is still unsized in ordinary GAS source. When the GAS opcode and operand
+tables allow PC-relative addressing, GAS can shorten it while preserving
+register masks and destination displacements. Distant targets, imports and
+writable destinations keep absolute fields. Use .opforge for a fixed ABS32
+field.
 
 Multiline inline assembly
 -------------------------
@@ -143,9 +155,9 @@ Use the variables and working directory from the plain.c example. Build
 the caller with the stock tools and repeat with -O0 in place of -O2.
 
     "$cc" $flags -c "$examples/multiline-main.c" -o multiline-main.o
-    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge \
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline \
         -c "$examples/multiline.c" -o strict.o
-    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge,--opforge-gas-fallback \
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline,--opforge-gas-fallback \
         -DGAS_ADD -c "$examples/multiline.c" -o mixed.o
     "$cc" $flags multiline-main.o strict.o -o multiline-strict
     "$cc" $flags multiline-main.o mixed.o -o multiline-mixed
@@ -187,6 +199,13 @@ Use GCC constraints for every input and output and declare condition codes
 and memory effects. The inline example exercises +d, d, i and a, including a
 memory clobber on the store. A C++-enabled Apollo installation can compile
 the same example with m68k-amigaos-g++. The test reports a skip if absent.
+
+GCC chooses the effective address for an "m" operand. That choice can vary
+with optimization. For example, a pointer access can become ([4,sp],4)
+inside the asm block. The current fragment API rejects this memory-indirect
+form. Use an "a" constraint with (%[ptr]) for a register-based access,
+describe the memory effects, or enable fallback for GAS addressing modes.
+Use "+a" for an address changed by postincrement or predecrement.
 
 Instruction contract
 --------------------
@@ -234,8 +253,8 @@ For D1,D2 the encodings are 4C01 2800 and 4C01 2000 respectively.
 The regression suite verifies the exact words and compares each complete
 object with the ordinary GAS reference.
 
-In ordinary GAS use jne for automatic branch sizing. With --opforge use
-bne. Without --opforge this fork aliases bne to bne.w. In a standalone
+In ordinary GAS use jne for automatic branch sizing. In opForge assembly
+use bne. Native GAS in this fork aliases bne to bne.w. In a standalone
 test with "bne done", ".space 32766" and "done: rts", the SDK assembler
 emitted 6600 8000 without a diagnostic, wrapping the forward displacement.
 Both local builds reproduced it. With jne all three emitted 66FF 0000 8002
@@ -539,10 +558,25 @@ The current 68080 package uses a separate vector register file.
     VADD.B V0,V1,V2        FE00 1210
     VMOVE16 V2,(A0)        0EC2 5410
 
-ammx.c keeps all four instructions in one asm block. GCC supplies the
-pointer in a data register. An explicit MOVEA.L loads A0 so the compiler
-can use ordinary data-register loads in strict mode. The block declares
-A0, condition codes and memory clobbered. GCC need not allocate V registers.
+For C use inline-ammx.c with -Wa,--opforge-inline. The "+a" constraint
+lets GCC allocate the address register and records the two postincrements.
+The block declares condition code and memory effects. Keep V registers
+local to the block because this GCC has no register constraints for them.
+
+    void packed_add(unsigned vectors[3][4])
+    {
+        __asm__ volatile (
+            "vmove16 (%[p])+,v0\n\t"
+            "vmove16 (%[p])+,v1\n\t"
+            "vadd.b v0,v1,v2\n\t"
+            "vmove16 v2,(%[p])"
+            : [p] "+a" (vectors)
+            :
+            : "cc", "memory");
+    }
+
+The separate ammx.c control uses a data register and an explicit MOVEA.L
+to A0 for the quoted and whole-file tests.
 
 The add shares its words with the retired PADD.B D0,D1,D2. The regression
 suite checks the full load/add/store sequence and requires rejection of
@@ -556,14 +590,16 @@ Use the same Bash variables and working directory as above. This executable
 requires a 68080 core with 128-bit AMMX. Repeat the whole compile and link
 sequence with -O0 in place of -O2 to test both settings.
 
-    "$cc" $flags -B"$work/with/bin/" -c "$examples/inline.c" -o inline.o
-    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge -DPLAIN_ASM \
-        -c "$examples/ammx.c" -o ammx.o
-    "$cc" $flags -c "$examples/fixture.c" -o fixture.o
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline -DPLAIN_ASM \
+        -c "$examples/inline.c" -o inline.o
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline \
+        -c "$examples/inline-ammx.c" -o ammx.o
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline \
+        -c "$examples/fixture.c" -o fixture.o
     "$cc" $flags fixture.o inline.o ammx.o -o probe-ammx
 
 The fixture runs without arguments and writes output.bin in its working
-directory. Use a fresh directory or a trusted AmigaCtl build 9 probe job.
+directory. Use a fresh directory or a trusted AmigaCtl probe job.
 For AmigaCtl, run python3 -B stage_fixture.py probe /absolute/path/to/probe-ammx
 from the AmigaCtl checkout. Submit its fixture digest via amiga_build under
 a trusted fixture grant. Match the job ID and digest on amiga_status and
@@ -828,6 +864,22 @@ output bytes. FS-UAE 3.1.66 ran the same probe objects on an emulated
 runs had fresh start and completion markers, returned zero and printed
 the expected line. All four binary outputs matched the hardware results.
 The three calls exercised BNE taken, BEQ taken and fallthrough to MOVEQ.
+
+Inline-only qualification, 2027-01-01
+-------------------------------------
+
+With -Wa,--opforge-inline the scalar C probes matched the stock Apollo
+controls at -O0 and -O2. Each comparison covered the probe object, caller
+object and linked Hunk. Both strict and fallback multiline cases used the
+automatic branch-sizing controls described above. The caller and link
+used -m68080 for the hardware builds and -m68040 for FS-UAE. The asm
+translation units used -m68080 throughout.
+
+All 22 scalar programs completed on the emulated 68040. The host checked
+fresh start and completion markers, zero exits, console text and expected
+output files. The 128-bit inline-ammx.c builds matched the fixed vector
+words above in the debug objects and executables. No vector instructions
+ran in FS-UAE. Physical execution of those builds remains unverified.
 
 Toolchain baseline
 ------------------

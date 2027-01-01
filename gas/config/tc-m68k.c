@@ -30,8 +30,10 @@
 
 #ifdef HAVE_OPFORGE
 #include <opforge.h>
+#include "input-file.h"
 static void s_opforge (int);
 static bool flag_opforge;
+bool m68k_opforge_inline;
 static bool flag_opforge_gas_fallback;
 #endif
 
@@ -4598,7 +4600,8 @@ static bool
 m68k_opforge (const char *source, size_t len, bool quoted,
               const struct m68k_incant *opcode)
 {
-  const char *name = quoted ? ".opforge" : "--opforge";
+  const char *name = quoted ? ".opforge"
+		     : m68k_opforge_inline ? "--opforge-inline" : "--opforge";
   bool fallback = !quoted && flag_opforge_gas_fallback;
   bool handled = true;
   opforge_asm_report *report;
@@ -4618,7 +4621,7 @@ m68k_opforge (const char *source, size_t len, bool quoted,
       if (reason)
         {
           if (!fallback)
-            as_bad (_("--opforge: %s -- %s"), reason, source);
+            as_bad (_("%s: %s -- %s"), name, reason, source);
           return !fallback;
         }
     }
@@ -4635,8 +4638,8 @@ m68k_opforge (const char *source, size_t len, bool quoted,
           && opforge_declined (report, fragment.state))
         handled = false;
       else if (message && column && !quoted)
-        as_bad (_("--opforge at instruction column %lu: %s -- %s"),
-                (unsigned long) column, message, source);
+        as_bad (_("%s at instruction column %lu: %s -- %s"),
+                name, (unsigned long) column, message, source);
       else if (message && column)
         as_bad (_(".opforge at instruction column %lu: %s"),
                 (unsigned long) column, message);
@@ -4653,7 +4656,7 @@ m68k_opforge (const char *source, size_t len, bool quoted,
       if (sym && S_GET_SEGMENT (sym) == reg_section)
         {
           if (!fallback)
-            as_bad (_("--opforge: GAS register used as a symbol -- %s"), source);
+            as_bad (_("%s: GAS register used as a symbol -- %s"), name, source);
           handled = !fallback;
         }
       else
@@ -4769,7 +4772,8 @@ md_assemble (char *str)
 #ifdef HAVE_OPFORGE
   /* Offer instructions, including mnemonics unknown to GAS, to opForge
      before parsing operands or creating symbols.  Keep pseudo-ops in GAS.  */
-  if (flag_opforge && args != insn && (!opcode || opcode->m_operands)
+  if ((flag_opforge || (m68k_opforge_inline && input_file_in_app))
+      && args != insn && (!opcode || opcode->m_operands)
       && m68k_opforge (insn, strlen (insn), false, opcode))
     return;
 #endif
@@ -4976,8 +4980,10 @@ md_begin (void)
   int i;
 
 #ifdef HAVE_OPFORGE
-  if (flag_opforge_gas_fallback && !flag_opforge)
-    as_fatal (_("--opforge-gas-fallback requires --opforge"));
+  if (flag_opforge && m68k_opforge_inline)
+    as_fatal (_("--opforge and --opforge-inline are mutually exclusive"));
+  if (flag_opforge_gas_fallback && !flag_opforge && !m68k_opforge_inline)
+    as_fatal (_("--opforge-gas-fallback requires --opforge or --opforge-inline"));
 #endif
 
   /* Set up hash tables with 68000 instructions.
@@ -8045,6 +8051,8 @@ struct option md_longopts[] = {
   {"opforge", no_argument, NULL, OPTION_OPFORGE},
 #define OPTION_OPFORGE_GAS_FALLBACK (OPTION_MD_BASE + 9)
   {"opforge-gas-fallback", no_argument, NULL, OPTION_OPFORGE_GAS_FALLBACK},
+#define OPTION_OPFORGE_INLINE (OPTION_MD_BASE + 10)
+  {"opforge-inline", no_argument, NULL, OPTION_OPFORGE_INLINE},
 #endif
   {NULL, no_argument, NULL, 0}
 };
@@ -8058,6 +8066,10 @@ md_parse_option (int c, const char *arg)
 #ifdef HAVE_OPFORGE
     case OPTION_OPFORGE:
       flag_opforge = true;
+      break;
+
+    case OPTION_OPFORGE_INLINE:
+      m68k_opforge_inline = true;
       break;
 
     case OPTION_OPFORGE_GAS_FALLBACK:
@@ -8285,8 +8297,9 @@ md_show_usage (FILE *stream)
 
 #ifdef HAVE_OPFORGE
   fprintf (stream, _("\
---opforge               require opForge for unquoted 68080 instructions\n\
---opforge-gas-fallback  with --opforge, let GAS assemble unsupported forms\n\
+--opforge-inline        require opForge for 68080 instructions in GCC #APP blocks\n\
+--opforge               require opForge for unquoted 68080 instructions file-wide\n\
+--opforge-gas-fallback  let GAS assemble unsupported forms in the selected scope\n\
 "));
 #endif
 

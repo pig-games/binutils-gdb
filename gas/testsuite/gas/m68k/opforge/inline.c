@@ -7,7 +7,7 @@ extern unsigned finish(unsigned);
 
 unsigned add(unsigned a, unsigned b, unsigned *out)
 {
-#ifdef GAS_REFERENCE
+#if defined(GAS_REFERENCE) || defined(PLAIN_ASM)
 #define INSN(text) text
 #else
 #define INSN(text) ".opforge \"" text "\""

@@ -31,6 +31,9 @@
    Another group of these functions is in the expr.c module.  */
 
 #include "as.h"
+#ifdef tc_preserve_app
+#include "input-file.h"
+#endif
 #include "safe-ctype.h"
 #include "subsegs.h"
 #include "sb.h"
@@ -847,6 +850,21 @@ do_align (unsigned int n, char *fill, unsigned int len, unsigned int max)
     record_alignment (now_seg, n - OCTETS_PER_BYTE_POWER);
 }
 
+/* A compiler block can span input buffers, which always start on a line
+   boundary.  When tracking scope, ignore marker text in trailing comments.  */
+static char *
+find_app_end (char *start)
+{
+  char *end = strstr (start, "#NO_APP\n");
+
+#ifdef tc_preserve_app
+  if (tc_preserve_app)
+    while (end && end != start && end[-1] != '\n')
+      end = strstr (end + 1, "#NO_APP\n");
+#endif
+  return end;
+}
+
 /* We read the file, putting things into a web that represents what we
    have been reading.  */
 void
@@ -862,6 +880,9 @@ read_a_source_file (const char *name)
   found_comment = 0;
 #endif
 
+#ifdef tc_preserve_app
+  input_file_in_app = false;
+#endif
   buffer = input_scrub_new_file (name);
 
   listing_file (name);
@@ -1302,6 +1323,17 @@ read_a_source_file (const char *name)
 	      size_t len;
 
 	      s = input_line_pointer;
+#ifdef tc_preserve_app
+	      /* With preprocessing enabled the input is already scrubbed.
+		 Only change scope when the reader reaches the marker.  */
+	      if (tc_preserve_app && preprocess && next_char == '#'
+		  && (startswith (s, "APP\n") || startswith (s, "NO_APP\n")))
+		{
+		  input_file_in_app = *s == 'A';
+		  ignore_rest_of_line ();
+		  continue;
+		}
+#endif
 	      if (!startswith (s, "APP\n"))
 		{
 		  /* We ignore it.  */
@@ -1311,7 +1343,7 @@ read_a_source_file (const char *name)
 	      bump_line_counters ();
 	      s += 4;
 
-	      ends = strstr (s, "#NO_APP\n");
+	      ends = find_app_end (s);
 	      len = ends ? ends - s : buffer_limit - s;
 
 	      sb_build (&sbuf, len + 100);
@@ -1327,7 +1359,7 @@ read_a_source_file (const char *name)
 		      buffer_limit = input_scrub_next_buffer (&buffer);
 		      if (!buffer_limit)
 			break;
-		      ends = strstr (buffer, "#NO_APP\n");
+		      ends = find_app_end (buffer);
 		      len = ends ? ends - buffer : buffer_limit - buffer;
 		      sb_add_buffer (&sbuf, buffer, len);
 		    }
@@ -1336,6 +1368,11 @@ read_a_source_file (const char *name)
 
 	      input_line_pointer = ends ? ends + 8 : NULL;
 	      input_scrub_include_sb (&sbuf, input_line_pointer, expanding_none);
+#ifdef tc_preserve_app
+	      /* The input stack restores the previous scope at #NO_APP.  */
+	      if (tc_preserve_app && next_char == '#')
+		input_file_in_app = true;
+#endif
 	      sb_kill (&sbuf);
 	      buffer_limit = input_scrub_next_buffer (&input_line_pointer);
 	      continue;

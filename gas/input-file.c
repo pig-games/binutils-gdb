@@ -31,6 +31,12 @@
    preprocessed by app.  It is zero if the file can be read straight in.  */
 int preprocess = 0;
 
+#ifdef tc_preserve_app
+/* Parser position, independent of how far ahead the scrubber has read.
+   Macro, repeat and include inputs inherit their caller's context.  */
+bool input_file_in_app;
+#endif
+
 /* This code opens a file, then delivers BUFFER_SIZE character
    chunks of the file on demand.
    BUFFER_SIZE is supposed to be a number chosen for speed.
@@ -50,6 +56,9 @@ struct saved_file
     FILE * f_in;
     const char * file_name;
     int    preprocess;
+#ifdef tc_preserve_app
+    bool   in_app;
+#endif
     char * app_save;
   };
 
@@ -86,6 +95,9 @@ input_file_push (void)
   saved->f_in = f_in;
   saved->file_name = file_name;
   saved->preprocess = preprocess;
+#ifdef tc_preserve_app
+  saved->in_app = input_file_in_app;
+#endif
   if (preprocess)
     saved->app_save = app_push ();
 
@@ -105,6 +117,9 @@ input_file_pop (char *arg)
   f_in = saved->f_in;
   file_name = saved->file_name;
   preprocess = saved->preprocess;
+#ifdef tc_preserve_app
+  input_file_in_app = saved->in_app;
+#endif
   if (preprocess)
     app_pop (saved->app_save);
 
@@ -183,6 +198,11 @@ input_file_open (const char *filename,
 	  char *p = fgets (buf, sizeof (buf), f_in);
 	  if (p && startswith (p, "PP") && ISSPACE (p[2]))
 	    preprocess = 1;
+#ifdef tc_preserve_app
+	  /* The first line is consumed here, before the normal reader.  */
+	  if (tc_preserve_app && p && !strcmp (p, "PP\n"))
+	    input_file_in_app = true;
+#endif
 	  if (!p || !strchr (p, '\n'))
 	    ungetc ('#', f_in);
 	  else

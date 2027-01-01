@@ -24,6 +24,8 @@
 #define TC_M68K 1
 
 #ifdef HAVE_OPFORGE
+#define tc_preserve_app m68k_opforge_inline
+extern bool m68k_opforge_inline;
 #define TC_TRACK_INSERTED_QUOTE
 extern void input_scrub_inserted_quote (const char *);
 extern bool input_scrub_is_inserted_quote (const char *);

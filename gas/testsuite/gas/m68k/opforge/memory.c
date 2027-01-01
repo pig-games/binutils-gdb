@@ -4,11 +4,14 @@ extern unsigned *Pointer;
 
 /* Force the same fixed field width so GAS need not defer read fixups
    until relaxation and reorder the Hunk reference list. */
-#ifdef GAS_REFERENCE
+#if defined(GAS_REFERENCE) || defined(PLAIN_ASM)
 #define INSN(text) text
-#define ABS_LONG ".l"
 #else
 #define INSN(text) ".opforge \"" text "\""
+#endif
+#ifdef GAS_REFERENCE
+#define ABS_LONG ".l"
+#else
 #define ABS_LONG ""
 #endif
 

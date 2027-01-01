@@ -11,9 +11,14 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 STRICT = ("--opforge",)
-MIXED = ("--opforge", "--opforge-gas-fallback")
+INLINE = ("--opforge-inline",)
+FALLBACK = ("--opforge-gas-fallback",)
+MIXED = STRICT + FALLBACK
+INLINE_MIXED = INLINE + FALLBACK
 GCC_STRICT = "-Wa," + ",".join(STRICT)
 GCC_MIXED = "-Wa," + ",".join(MIXED)
+GCC_INLINE = "-Wa," + ",".join(INLINE)
+GCC_INLINE_MIXED = "-Wa," + ",".join(INLINE_MIXED)
 # Two VMOVE16 loads, VADD.B V0,V1,V2 and a VMOVE16 store. The add alone
 # shares its words with a retired 64-bit instruction.
 AMMX_ADD = bytes.fromhex("0ed8 5400 0ed8 5401 fe00 1210 0ec2 5410")
@@ -447,11 +452,14 @@ def integer_branches(stock, enabled):
 def unquoted(stock, disabled, enabled):
     help_text = run(enabled, "--help")
     check("--opforge" not in run(disabled, "--help"), "disabled help advertises opForge")
-    for option in MIXED:
-        check(option in help_text, help_text)
+    for option in MIXED + INLINE:
+        check(option + " " in help_text, help_text)
         check(option in run(disabled, option, "--help", fail=True), option)
-    error = run(enabled, "-m68080", MIXED[1], "-o", "bad.o", "unit.s", fail=True)
+    error = run(enabled, "-m68080", *FALLBACK, "-o", "bad.o", "unit.s", fail=True)
     check("requires --opforge" in error and not Path("bad.o").exists(), error)
+    for options in (STRICT + INLINE, INLINE + STRICT):
+        error = run(enabled, "-m68080", *options, "-o", "bad.o", "unit.s", fail=True)
+        check("mutually exclusive" in error and not Path("bad.o").exists(), error)
 
     # Neither a bare VADD.B nor the retained zero displacement can be
     # reproduced by trying the native assembler first.
@@ -524,6 +532,90 @@ def unquoted(stock, disabled, enabled):
     print("PASS strict unquoted opForge, explicit GAS fallback, syntax and layout safeguards")
 
 
+def inline_scope(stock, enabled):
+    # Apollo GCC suppresses ordinary input scrubbing with the first line.
+    # Keep distinguishable encodings on both sides of each #APP boundary.
+    head = b"#NO_APP\n\t.text\n\t.globl before,inside,after\nbefore:\n\tmove.l d0,a0\n"
+    load = b"\tmove.l 0(a0),d0\n"
+    wide = b"\tmove.l 0.w(a0),d0\n"
+    tail = b"\tpea 2.w\nafter:\n\trts\n"
+
+    def app(body):
+        return b'#APP\n| 7 "fixture.c" 1\n' + body + b'| 0 "" 2\n#NO_APP\n'
+
+    def layout(insn, branch):
+        return (head + load + app(b"inside:\n" + insn + branch) + load
+                + app(insn) + load + tail)
+
+    source = layout(load, b"\tbne after\n")
+    reference = assemble(stock, layout(wide, b"\tjne after\n"))
+    code = bytes.fromhex("2040 2010 2028 0000 660c 2010 2028 0000 2010 4878 0002 4e75")
+    check(code in reference[0] and not reference[1], "inline control layout")
+    for mode in (INLINE, INLINE_MIXED, INLINE_MIXED[::-1]):
+        check(assemble(enabled, source, options=mode) == reference, ("inline boundaries", mode))
+    check(assemble(enabled, source) == assemble(stock, source) != reference, "default changed")
+    check("move.l d0,a0" in assemble(enabled, source, options=STRICT, fail=True),
+          "whole-file scope changed")
+
+    # -fverbose-asm omits the initial #NO_APP. Exercise both the raw GCC
+    # path and the normal scrubber, including a split marker, a multi-buffer
+    # block and a marker inside an ordinary trailing comment.
+    for header in (b"#NO_APP\n", b"| compiler options\n"):
+        marks = b"#APPLE\n# APP\n#APP1\n#APP extra\n"
+        body = b"\tnop | #NO_APP\n" + b"\n" * 32768 + load
+        prefix = header + b"\t.text\n" + marks + load
+        prefix += b"\n" * (32766 - len(prefix))
+        marked = prefix + b"#APP\n" + body + b"#NO_APP\n" + load
+        check(assemble(enabled, marked, options=INLINE)
+              == assemble(stock, b".text\n" + load + b" nop\n" + wide + load),
+              ("marker handling", header))
+    verbose = source.replace(b"#NO_APP\n", b"| compiler options\n", 1)
+    check(assemble(enabled, verbose, options=INLINE) == reference, "verbose GCC scope")
+    check(assemble(enabled, verbose) == assemble(stock, verbose), "native verbose input changed")
+    check(assemble(enabled, b"#APP\n" + load + b"#NO_APP\n" + load, options=INLINE)
+          == assemble(stock, wide + load), "opening line scope")
+
+    # A macro is scoped where it is expanded. Repeats and includes inherit
+    # that scope. A final file-scope asm can run to EOF without #NO_APP.
+    Path("load.s").write_bytes(load)
+    nested = (b'#NO_APP\n\t.text\n\t.macro load\n' + load + b'\t.endm\n'
+              + app(b'\t.rept 2\n\tload\n\t.endr\n\t.include "load.s"\n')
+              + b'\tload\n\t.include "load.s"\n#APP\n' + load)
+    check(assemble(enabled, nested, options=INLINE)
+          == assemble(stock, b".text\n" + wide * 3 + load * 2 + wide),
+          "nested input or trailing APP scope")
+    Path("one.s").write_bytes(b"#APP\n" + load)
+    Path("two.s").write_bytes(load)
+    run(enabled, "--traditional-format", "-m68080", *INLINE, "-o", "unit.o", "one.s", "two.s")
+    check(Path("unit.o").read_bytes() == assemble(stock, wide + load)[0], "scope leaked to next file")
+
+    # Plain source without compiler markers and instructions following
+    # #NO_APP stay native. Explicit .opforge remains strict in any scope.
+    vector = b"\tvadd.b v0,v1,v2\n"
+    for native in (b".text\n" + load, b"#NO_APP\n\t.text\n" + app(b"") + load):
+        check(assemble(enabled, native, options=INLINE) == assemble(stock, native), native)
+        check(assemble(enabled, native + vector, options=INLINE, fail=True)
+              == assemble(stock, native + vector, fail=True), "inline scope escaped")
+    body = b"#NO_APP\n\t.text\n" + app(vector)
+    check(assemble(enabled, body, options=INLINE)
+          == assemble(enabled, b'.text\n .opforge "vadd.b v0,v1,v2"\n'), "inline VADD.B")
+    for mode in (INLINE, INLINE_MIXED):
+        error = assemble(enabled, body, "-m68000", fail=True, options=mode)
+        check("--opforge-inline requires the 68080 target" in error, error)
+        error = assemble(enabled, body + b'.opforge "add.l #2,d0"\n', fail=True, options=mode)
+        check(".opforge at instruction column" in error, error)
+        error = assemble(enabled, body + app(b"\tbra _Missing\n"), fail=True, options=mode)
+        check("same section" in error, error)
+    # The same C "m" constraint can become memory-indirect after GCC
+    # optimization. Strict mode must not guess at the pointer indirection.
+    indirect = head + app(b"\tmove.l ([4,sp],4),d0\n") + tail
+    error = assemble(enabled, indirect, options=INLINE, fail=True)
+    check(error.count("Error:") == 1 and "--opforge-inline" in error and "([4,sp],4)" in error, error)
+    check(assemble(enabled, indirect, options=INLINE_MIXED) == assemble(stock, indirect),
+          "indirect memory fallback")
+    print("PASS inline-only scope, compiler instructions, nested input and labels across blocks")
+
+
 def multiline_block(stock, enabled):
     # Exercise the GCC block even on hosts without the Apollo SDK. One
     # fallback must leave both surrounding branches eligible for relaxation.
@@ -532,11 +624,12 @@ def multiline_block(stock, enabled):
     control = assemble(stock, block.replace(b"beq ", b"jeq ").replace(b"bne ", b"jne "))
     check(bytes.fromhex("d081 6706 5480 6602 70ff") in control[0] and not control[1], control)
     check(assemble(stock, block)[0] != control[0], "expected word branches from stock GAS")
-    error = assemble(enabled, block, options=STRICT, fail=True)
-    check(error.count("Error:") == 1 and "add.l #2" in error, error)
-    check(assemble(enabled, block, options=MIXED) == control, "fallback inside inline block")
-    strict = block.replace(b"add.l #2", b"addq.l #2")
-    check(assemble(enabled, strict, options=STRICT) == control, "strict inline block")
+    for mode, source in ((STRICT, block), (INLINE, block), (INLINE, b"#NO_APP\n" + block)):
+        error = assemble(enabled, source, options=mode, fail=True)
+        check(error.count("Error:") == 1 and mode[0] in error and "add.l #2" in error, error)
+        check(assemble(enabled, source, options=mode + FALLBACK) == control, "inline fallback")
+        strict = source.replace(b"add.l #2", b"addq.l #2")
+        check(assemble(enabled, strict, options=mode) == control, "strict inline block")
     print("PASS multiline inline block, strict rejection and short branches around GAS fallback")
 
 
@@ -627,6 +720,7 @@ def direct(disabled, enabled, prefix):
     pc_relative(stock, enabled)
     integer_branches(stock, enabled)
     unquoted(stock, disabled, enabled)
+    inline_scope(stock, enabled)
     multiline_block(stock, enabled)
 
 
@@ -660,6 +754,10 @@ def probe_link(gcc, flags, level, use, fixture, symbol, entry=None):
     def build(*options):
         run(gcc, *flags, level, *options, "-c", source, "-o", "external.o")
         run(gcc, *flags, level, "external-main.o", "external.o", "-o", "external-probe")
+        if entry is not None:
+            missing = run(gcc, *flags, level, "-nostdlib", f"-Wl,-e,{entry}", "external.o",
+                          "-o", "missing-definition", fail=True)
+            check("undefined reference" in missing and symbol.lstrip("_") in missing, missing)
         return Path("external.o").read_bytes(), Path("external-probe").read_bytes()
 
     reference = build("-DGAS_REFERENCE")
@@ -669,12 +767,16 @@ def probe_link(gcc, flags, level, use, fixture, symbol, entry=None):
     plain = "-DPLAIN_ASM" if fixture == "branches" else "-DGAS_REFERENCE"
     check(build(use, plain, GCC_MIXED) == reference,
           f"unquoted {fixture} object or executable mismatch at {level}")
+    # Quoted ABS32 controls force .l. The inline spelling leaves the width
+    # to GAS, which may change the order of Hunk reference records.
+    if fixture in ("absolute", "memory"):
+        plain = "-DPLAIN_ASM"
+        reference = build(plain)
+    check(build(use, plain, GCC_INLINE) == reference,
+          f"inline-only {fixture} object or executable mismatch at {level}")
     if entry is None:
         print(f"PASS {level} GCC {fixture}, complete debug object and executable")
         return
-    missing = run(gcc, *flags, level, "-nostdlib", f"-Wl,-e,{entry}", "external.o",
-                  "-o", "missing-definition", fail=True)
-    check("undefined reference" in missing and symbol.lstrip("_") in missing, missing)
     print(f"PASS {level} GCC {fixture}, C definition and missing definition")
 
 
@@ -698,6 +800,8 @@ def plain_c(gcc, flags, level, use, enabled):
 
     obj = build()
     reference = link()
+    check(build(use, GCC_INLINE) == obj, f"inline-only add object at {level}")
+    check(link(use, GCC_INLINE) == reference, f"ordinary C caller changed at {level}")
     check(build(use, GCC_STRICT) == obj, f"strict add object at {level}")
     error = run(*args, use, GCC_STRICT, "-c", caller, "-o", "strict.o", fail=True)
     check("--opforge" in error and "pea " in error, error)
@@ -715,9 +819,10 @@ def multiline_c(gcc, flags, level, use):
     labels = re.findall(r"\.Ldone[0-9]+", text)
     check(text.count("#APP") == 1 and ".opforge" not in text and "add.l #2" in text
           and len(labels) == 3 and len(set(labels)) == 1, text)
-    error = run(*args, use, GCC_STRICT, "-DGAS_ADD", "-c", source, "-o", "rejected.o", fail=True)
-    check(error.count("Error:") == 1 and "--opforge" in error and "add.l #2" in error
-          and not Path("rejected.o").exists(), error)
+    for option in (GCC_STRICT, GCC_INLINE):
+        error = run(*args, use, option, "-DGAS_ADD", "-c", source, "-o", "rejected.o", fail=True)
+        check(error.count("Error:") == 1 and option.split(",")[1] in error and "add.l #2" in error
+              and not Path("rejected.o").exists(), error)
 
     def build(*options):
         run(*args, *options, "-c", source, "-o", "multiline.o")
@@ -728,6 +833,10 @@ def multiline_c(gcc, flags, level, use):
     check(build("-DGAS_REFERENCE", "-DGAS_ADD") == reference, f"stock ADD controls at {level}")
     check(build(use, GCC_STRICT) == reference, f"strict multiline mismatch at {level}")
     check(build(use, GCC_MIXED, "-DGAS_ADD") == reference, f"multiline fallback mismatch at {level}")
+    check(build(use, GCC_INLINE) == reference, f"inline-only multiline mismatch at {level}")
+    check(build(use, GCC_INLINE_MIXED, "-DGAS_ADD") == reference, f"inline fallback at {level}")
+    check(build(use, GCC_INLINE, "-fverbose-asm") == build("-DGAS_REFERENCE", "-fverbose-asm"),
+          f"verbose inline block mismatch at {level}")
     print(f"PASS {level} multiline C inline assembly, local label and per-instruction fallback")
 
 
@@ -782,6 +891,8 @@ def compiler(prefix, disabled, enabled):
             if driver == gcc:
                 check(compile_and_link(use, "-DGAS_REFERENCE", GCC_MIXED) == reference,
                       f"unquoted extended assembly mismatch at {level}")
+                check(compile_and_link(use, "-DPLAIN_ASM", GCC_INLINE) == reference,
+                      f"inline-only extended assembly mismatch at {level}")
             print(f"PASS {driver.name} {level} substitution, complete debug object and executable")
         run(gcc, *flags, level, use, "-c", HERE / "ammx.c", "-o", "ammx.o")
         quoted = Path("ammx.o").read_bytes()
@@ -795,6 +906,20 @@ def compiler(prefix, disabled, enabled):
         check(probe.startswith(bytes.fromhex("000003f3")) and AMMX_ADD in probe,
               "expected 128-bit vector block in linked Hunk fixture")
         print(f"PASS {level} inline VMOVE16 and VADD.B encoding and hardware fixture link")
+
+        # A natural +a constraint lets GCC load the address itself. Its
+        # setup and spill instructions must work without enabling fallback.
+        source = HERE / "inline-ammx.c"
+        run(gcc, *flags, level, use, GCC_INLINE, "-S", source, "-o", "vector.s")
+        text = Path("vector.s").read_text()
+        block = re.search(r"^#APP\n(.*?)^#NO_APP$", text, re.M | re.S)
+        check(block and ".opforge" not in text and block[1].count("vmove16") == 3, text)
+        run(gcc, *flags, level, use, GCC_INLINE, "-c", source, "-o", "vector.o")
+        run(gcc, *flags, level, use, GCC_INLINE, "-c", HERE / "fixture.c", "-o", "fixture.o")
+        run(gcc, *flags, level, "fixture.o", "inline.o", "vector.o", "-o", "probe-inline")
+        for path in ("vector.o", "probe-inline"):
+            check(Path(path).read_bytes().count(AMMX_ADD) == 1, (level, path))
+        print(f"PASS {level} inline-only AMMX with GCC address register and native C caller")
 
 
 if __name__ == "__main__":

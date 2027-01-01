@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 extern unsigned Cells[4];
 
-#ifdef GAS_REFERENCE
+#if defined(GAS_REFERENCE) || defined(PLAIN_ASM)
 #define INSN(text) text
-#define ABS_LONG ".l"
 #else
 #define INSN(text) ".opforge \"" text "\""
+#endif
+#ifdef GAS_REFERENCE
+#define ABS_LONG ".l"
+#else
 #define ABS_LONG ""
 #endif
 
