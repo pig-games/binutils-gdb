@@ -1164,6 +1164,36 @@ fixture and download digests, exit codes and both outputs. The A6000 ran
 Exec 51.3 with AmigaCtl build 11 in session 146. AmigaCtl identified the
 CPU as FPGA and supplied no core build number.
 
+Phase 3 register operands on FS-UAE, 2027-01-02
+-----------------------------------------------
+
+Apollo GCC 6.5.0b compiled registers.c with binutils 0e132686 and opForge
+9ff44f25 using -m68080 and -Wa,--opforge-inline without GAS fallback.
+The inline block used MOVE.L to load address registers, MOVEM.L to save
+and restore register lists, and MULU.L and DIVU.L with the D3:D2 pair.
+
+All four runs passed on FS-UAE's emulated 68040. For each configuration
+the inline object was byte-identical to the one in the 68080 build.
+Only the caller (registers-main.c) and link used -m68040. Each executable
+matched the corresponding stock Apollo build byte for byte.
+
+    Level   Frame option              FS-UAE exit
+    -O0     -fomit-frame-pointer           0
+    -O0     -fno-omit-frame-pointer        0
+    -O2     -fomit-frame-pointer           0
+    -O2     -fno-omit-frame-pointer        0
+
+The caller checked both halves of 0x80000001 times 3, then the quotient
+and remainder after dividing the product by 7. The host verified fresh
+start and completion markers, exit 0, the console line and all 16 bytes
+of output.bin for each run.
+
+    registers 80000003 00000001 36db6db7 00000002
+    80 00 00 03 00 00 00 01 36 DB 6D B7 00 00 00 02
+
+This run covered scalar instructions on FS-UAE only. A6000 execution and
+68080-specific register extensions remain unverified by this probe.
+
 Toolchain baseline
 ------------------
 
