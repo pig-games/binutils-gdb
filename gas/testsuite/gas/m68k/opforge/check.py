@@ -793,14 +793,17 @@ def register_operands(stock, enabled):
                 b"add.l d15,(a8)", b"movem.l d0/d1,(a8)", b"move.l _Cells,d8"):
         error = assemble(enabled, block([bad]), options=INLINE, fail=True)
         check("--opforge-inline" in error and bad.decode() in error, (bad, error))
-    # A single-result divide has no remainder register on the current
-    # core. The stock SDK repeats D2 in the low bits of the extension.
-    single = block([b"divu.l #5,d2"])
+    # Single-result division repeats the quotient register in the low
+    # field. A zero there requests a D0 remainder for nonzero destinations.
+    forms = [b"div%s.l %s,d%d" % (sign, src, dst)
+             for sign in (b"u", b"s") for dst in range(8)
+             for src in (b"d1", b"#5", b"(a0)", b"6(a3,d2.l*4)")]
+    single = block(forms)
     obj, warnings = assemble(enabled, single, options=INLINE)
-    check(not warnings and bytes.fromhex("4c7c 2000 0000 0005 4e75") in obj,
-          "current single-result divide")
-    check(bytes.fromhex("4c7c 2002 0000 0005 4e75") in assemble(stock, single)[0],
-          "stock single-result divide")
+    check(not warnings and (obj, warnings) == assemble(stock, single)
+          and bytes.fromhex("4c41 2002 4c7c 2002 0000 0005") in obj
+          and bytes.fromhex("4c41 2802 4c7c 2802 0000 0005") in obj,
+          "single-result division must preserve unrelated registers")
     # The current 68080 encoder rejects memory indirection for long
     # arithmetic. An explicit fallback can still request stock GAS.
     indirect = block([b"divu.l ([4,sp],8),d1:d2"])
@@ -1247,6 +1250,10 @@ def inline_operands_c(gcc, flags, level, use):
                         r"bra\.s 1f", r"bra\.b 1f"):
             check(re.search(pattern, blocks), (pattern, blocks))
 
+        blocks = inline_program(args, use, "divide")
+        for op in ("divu.l d1,d2", "divs.l d1,d2"):
+            check(op in blocks, (op, blocks))
+
         blocks = inline_program(args, use, "registers")
         for pattern in (r"movem\.l d2-d4/a2-a3,-\(sp\)", r"move\.l d[0-7],a2",
                         r"move\.l d[0-7],a3", r"mulu\.l d4,d3:d2", r"divu\.l 4\(a2\),d3:d2",
@@ -1263,6 +1270,7 @@ def inline_operands_c(gcc, flags, level, use):
         check("undefined reference" in missing and "Cells" in missing, missing)
     print(f"PASS {level} GCC indirect and indexed inline operands with and without a frame pointer")
     print(f"PASS {level} GCC asm goto, forced widths, DBRA and repeated numeric labels")
+    print(f"PASS {level} GCC single-result division with a live D0 marker")
     print(f"PASS {level} GCC address aliases, register lists and paired arithmetic")
     print(f"PASS {level} GCC i and n constraints, external destination and symbolic immediate")
 

@@ -12,7 +12,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at e372e87c699f1e5687d7d1ce25cc61eaa67d0bba. Use paths without spaces.
+worktree at 62cbb3504ba862711196502697cfd263c295b8e9. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -436,10 +436,11 @@ For D1,D2 the encodings are 4C01 2800 and 4C01 2000 respectively.
 The regression suite verifies the exact words and compares each complete
 object with the ordinary GAS reference.
 
-Single-result DIVU.L and DIVS.L also use the current 68080 encoding.
-For divu.l #5,d2 opForge emits 4C7C 2000 0000 0005. The stock SDK repeats
-D2 in the low bits and emits 4C7C 2002 0000 0005. The suite checks these
-separately. The register probe uses a distinct pair instead.
+Single-result DIVU.L and DIVS.L repeat the quotient register in the
+remainder field. For divu.l #5,d2 both assemblers emit 4C7C 2002 0000 0005.
+Using 2000 here would overwrite D0. Explicit register pairs retain their
+separate remainder. The suite compares both signs across D0-D7 with
+register, immediate, indirect and indexed sources.
 
 In ordinary GAS use jne for automatic branch sizing. In opForge assembly
 use bne. Native GAS in this fork aliases bne to bne.w. In a standalone
@@ -1277,6 +1278,40 @@ exit status, console output and all 16 bytes of output.bin for each run.
 
 Floating-point branches, banked registers and 68080 long counters had
 assembly and layout checks only. This batch did not use the A6000.
+
+Single-result division, 2027-01-02
+----------------------------------
+
+divide.c keeps D0 live across DIVU.L D1,D2 and DIVS.L D1,D2. D1 is 5.
+The dividend is 17 or -17. divide-main.c checks both D0 markers and both
+D2 quotients and writes the four 32-bit values as 16 big-endian bytes. The SDK
+suite compares the objects and linked programs at -O0 and -O2 with
+and without a frame pointer.
+
+The execution comparison used Apollo GCC at -O2. Compile divide.c with
+-m68080, once with the stock SDK and once with -Wa,--opforge-inline using
+binutils 27cf923e and opForge 5da90780. Compile the caller and link with
+-m68040 for FS-UAE or -m68080 for the A6000. The object and each pair of
+executables differed only in the two extension bytes. The old opForge
+words were 4C41 2000 and 4C41 2800. GAS emitted 4C41 2002 and 4C41 2802.
+
+    Encoder       rc    D0 unsigned   D2 unsigned   D0 signed   D2 signed
+    old opForge   10    00000002      00000003      FFFFFFFE    FFFFFFFD
+    SDK GAS        0    13579BDF      00000003      2468ACE0    FFFFFFFD
+
+Both machines returned those results. FS-UAE produced fresh completion
+markers, logs and output.bin for both. The A6000 ran AmigaCtl 11, Exec
+51.3, epoch 157. Job 0000009d0000006b returned the failing baseline log.
+AmigaCtl withheld the binary artifact for that failed job. The control
+job 0000009d00000075 succeeded and returned the matching log and 16 bytes.
+The execution test covers D2 as the quotient, with D0 as a live register.
+It does not establish hardware behavior for banked destinations.
+
+After correcting the package and typed encoder, the rebuilt opForge
+object and both linked programs matched the successful controls byte for
+byte. The controls were the programs executed. The rebuilt 68080 Hunk
+and the hardware control both had SHA-256
+6c6700c43326db00fed55d0b1a174a6eca29e61c2295701edbf09522ec6b28db.
 
 Toolchain baseline
 ------------------
