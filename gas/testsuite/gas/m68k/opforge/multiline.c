@@ -13,7 +13,9 @@ unsigned adjust_sum(unsigned value, unsigned rhs)
     __asm__ volatile (
         "add.l %[rhs],%[value]\n\t"
         BEQ " .Ldone%=\n\t"
-#ifdef GAS_ADD
+#if defined(GAS_EXPRESSION)
+        "add.l #1+1,%[value]\n\t"
+#elif defined(GAS_ADD)
         "add.l #2,%[value]\n\t"
 #else
         "addq.l #2,%[value]\n\t"

@@ -94,7 +94,7 @@ def fixed_addresses(stock, enabled):
                         b"move.l here(a0),d0", b"move.l d1,here-here(sp)", b"lea ($,a0),a1",
                         b"move.l 4(a0,d0),d1", b"move.l (d0)+,d1", b"move.l -(a0)+,d1",
                         b"move.l d0,4(a1)+", b"move.l (pc)+,d1", b"lea (a0)+,a1",
-                        b"addq.l #9,(a0)+", b"move.l #0,(a0)+", b"swap a0", b"rts d0",
+                        b"addq.l #9,(a0)+", b"move.l #1+2,(a0)+", b"swap a0", b"rts d0",
                         b"bne.s d0", b"dbra.l d0,d1", b"fbne.w d0",
                         b"vadd.b d0,d1,d2", b"vadd.b v32,v1,v2", b"vmove16 _External,v0"):
         messages = assemble(enabled, b'.text\nhere: .opforge "%s"\n' % instruction, fail=True)
@@ -170,6 +170,11 @@ def absolute_fields(stock, enabled):
             (b"add.l _External,d0", "d0b9", 0, ""),
             (b"add.l d1,_External", "d3b9", 0, ""),
             (b"addq.l #2,_External", "54b9", 0, ""),
+            (b"add.l #2,4+_External", "54b9", 4, ""),
+            (b"btst #7,_External+8", "0839 0007", 8, ""),
+            (b"move.b #-1,_External", "13fc 00ff", 0, ""),
+            (b"move.l #0,_External-4", "23fc 0000 0000", -4, ""),
+            (b"and.l #0xff,_External", "02b9 0000 00ff", 0, ""),
             (b"cmp.l _External,d1", "b2b9", 0, ""),
             (b"cmpa.l #_External,a1", "b3fc", 0, ""),
             (b"and.w _External,d1", "c279", 0, ""),
@@ -483,7 +488,7 @@ def unquoted(stock, disabled, enabled):
             check("--opforge requires the 68080 target" in error, error)
         # A quoted request is always strict. Late errors cannot retry
         # after a relaxation decision, even if ordinary GAS accepts the line.
-        for source, reason in [(b'.opforge "move.l #0,d0"', ".opforge at instruction column"),
+        for source, reason in [(b'.opforge "move.l #1+2,d0"', ".opforge at instruction column"),
                                (b"bsr _External", "same section"),
                                (b"lea _External(pc),a0", "same section"),
                                (b"bra here-2147483647", "out of range")]:
@@ -503,8 +508,8 @@ def unquoted(stock, disabled, enabled):
 
     # These are genuine GAS forms. In particular 010 is octal, 1b names
     # a backward label and fp is a register. Never reinterpret them silently.
-    for instruction in (b"move.l #0,d0", b"jne done", b"dbra d0,done", b"move.l 4(a0,d0),d1",
-                        b"add.l %d0,%d1", b"moveq #010,d0", b"moveq #0x10,d0",
+    for instruction in (b"move.l #1+2,d0", b"jne done", b"dbra d0,done", b"move.l 4(a0,d0),d1",
+                        b"add.l %d0,%d1", b"moveq #010,d0", b"moveq #0b10,d0",
                         b"move.l #$10,d0", b"move.l _a0b+010,d0", b"bne 1b", b"move.l fp,d0",
                         b"move.l #_" + b"x" * 256 + b",d0"):
         source = b".text\n1: nop\n " + instruction + b"\ndone: rts\n"
@@ -602,11 +607,62 @@ def inline_scope(stock, enabled):
     for mode in (INLINE, INLINE_MIXED):
         error = assemble(enabled, body, "-m68000", fail=True, options=mode)
         check("--opforge-inline requires the 68080 target" in error, error)
-        error = assemble(enabled, body + b'.opforge "add.l #2,d0"\n', fail=True, options=mode)
+        error = assemble(enabled, body + b'.opforge "add.l #1+1,d0"\n', fail=True, options=mode)
         check(".opforge at instruction column" in error, error)
         error = assemble(enabled, body + app(b"\tbra _Missing\n"), fail=True, options=mode)
         check("same section" in error, error)
     print("PASS inline-only scope, compiler instructions, nested input and labels across blocks")
+
+
+def immediates(stock, enabled):
+    head = b"#NO_APP\n\t.text\n\t.globl before,after\nbefore:\n#APP\n"
+    tail = b"#NO_APP\nafter:\n\trts\n"
+    forms = [
+        b"move.l #12345,d0", b"add.l #2,d0", b"and.l #255,d0", b"lsl.l #2,d0",
+        b"btst #7,d0", b"move.b #-1,d1", b"move.l #0Xffffffff,d1",
+        b"move.l #-0x80,d0", b"move.l #0x80,d0", b"moveq #0x10,d0",
+        b"move.l #0,(a0)+", b"move.l #1,a0", b"move.w #65535,d2",
+        b"add.l #8,a0", b"sub.w #1,(a0)", b"subi.w #1,(a0)", b"cmp.l #-1,d1",
+        b"eor.b #0xff,4(a3)", b"or.l #0x80000000,d3", b"ror.w #8,d4",
+        b"and.l #0xFF,8(a0,d0.l*4)", b"add.l #2,([4,sp],8)", b"bset #31,d1",
+        b"move.l #+0XfF,d0", b"move.l # 0xff,d2", b"move.l #0xffffffff,a0",
+        b"mulu.l #12345,d4", b"muls.w #42,d3", b"divu.w #3,d3", b"chk.w #5,d1",
+        b"move.l #12345,4+_Cells", b"add.l #2,4+_Cells", b"move.l #4+_Cells,a0",
+    ]
+    for value in (-2147483648, -129, -128, -1, 0, 1, 8, 9, 127, 128, 4294967295):
+        forms.extend(op + b".l #%d,d2" % value for op in (b"move", b"add", b"sub"))
+    source = head + b"".join(b"\t%s\n" % s for s in forms) + tail
+    expected = assemble(stock, source)
+    check(not expected[1] and bytes.fromhex("203c 00003039 5480 0280 000000ff e588"
+                                           " 0800 0007 123c 00ff 72ff 7080 203c 00000080")
+          in expected[0], expected)
+    for mode in ((), INLINE, INLINE_MIXED):
+        check(assemble(enabled, source, options=mode) == expected, ("immediates", mode))
+    # ADDI retains the literal extension, putting the branch beyond byte range.
+    for op, prefix in ((b"add", "667e 5480"), (b"addi", "6600 0084 0680 00000002")):
+        block = head + b"\tbne after\n\t%s.l #2,d0\n\t.space 124\n" % op + tail
+        expected = assemble(stock, block.replace(b"bne", b"jne"))
+        check(bytes.fromhex(prefix) in expected[0], expected)
+        check(assemble(enabled, block, options=INLINE) == expected, ("immediate branch", op))
+    # A widened branch shifts both ABS32 fields. Only GAS can bind the
+    # destination, whether it is an import or defined in a later section.
+    block = (head + b"\tbne after\n\tmove.l #12345,4+_Cells\n\tadd.l #2,4+_Cells\n"
+             b"\t.space 150\n" + tail)
+    for definition in (b"", b".data\n_Cells: .long 1,2,3\n"):
+        expected = assemble(stock, block.replace(b"bne", b"jne") + definition)
+        check(assemble(enabled, block + definition, options=INLINE) == expected,
+              "GAS binding after branch relaxation")
+    overflow = head + b"\tmove.l #0x10,_x+2147483648\n" + tail
+    error = assemble(enabled, overflow, options=INLINE, fail=True)
+    check("column 17" in error and "signed 32-bit relocation addend" in error, error)
+    for bad in (b"move.l #0x,d0", b"move.l #0x1g,d0", b"move.l #0x100000000,d0",
+                b"move.l #0x10+_Cells,d0", b"move.b #256,d0", b"move.w #-32769,d0",
+                b"add.b #2,a0", b"lsl.l #0,d0", b"asr.w #9,d1", b"btst #256,(a0)",
+                b"sub.l #1,#_Cells", b"move.l #_One,_Two", b"move.l #1b,d0"):
+        error = assemble(enabled, head + b"\t%s\n" % bad + tail, options=INLINE, fail=True)
+        check(error.count("Error:") == 1 and "--opforge-inline" in error and bad.decode() in error,
+              (bad, error))
+    print("PASS inline integer literals, quick forms, explicit widths and external fields")
 
 
 def ordinary_indexed(stock, enabled):
@@ -720,9 +776,11 @@ def multiline_block(stock, enabled):
     check(bytes.fromhex("d081 6706 5480 6602 70ff") in control[0] and not control[1], control)
     check(assemble(stock, block)[0] != control[0], "expected word branches from stock GAS")
     for mode, source in ((STRICT, block), (INLINE, block), (INLINE, b"#NO_APP\n" + block)):
-        error = assemble(enabled, source, options=mode, fail=True)
-        check(error.count("Error:") == 1 and mode[0] in error and "add.l #2" in error, error)
-        check(assemble(enabled, source, options=mode + FALLBACK) == control, "inline fallback")
+        check(assemble(enabled, source, options=mode) == control, "strict ADD in inline block")
+        expr = source.replace(b"add.l #2", b"add.l #1+1")
+        error = assemble(enabled, expr, options=mode, fail=True)
+        check(error.count("Error:") == 1 and mode[0] in error and "add.l #1+1" in error, error)
+        check(assemble(enabled, expr, options=mode + FALLBACK) == control, "inline fallback")
         strict = source.replace(b"add.l #2", b"addq.l #2")
         check(assemble(enabled, strict, options=mode) == control, "strict inline block")
     print("PASS multiline inline block, strict rejection and short branches around GAS fallback")
@@ -785,7 +843,8 @@ def direct(disabled, enabled, prefix):
                  b'"move.l #_external-_other,d0"', b'"move.w #_external,(a0)"', b'"move.l (pc),d0"', b'"addq.l #9,d0"'):
         assemble(enabled, b".text\n .opforge " + body + b"\n", fail=True)
     for body in (b'move.l #0,d0', b'add.l #1,d0', b'sub.l #1,d0'):
-        assemble(enabled, b'.opforge "' + body + b'"\n', fail=True)
+        check(assemble(enabled, b'.opforge "' + body + b'"\n') == assemble(stock, body + b'\n'),
+              ("quoted immediate", body))
     symbols = assemble(enabled, b'.text\n.opforge "move.l #_external+_other,d0"\n', fail=True)
     check("unit.s:2:" in symbols and "column 8" in symbols, symbols)
     overflow = assemble(enabled, b'.text\n.opforge "move.l #_external+2147483648,d0"\n', fail=True)
@@ -816,6 +875,7 @@ def direct(disabled, enabled, prefix):
     integer_branches(stock, enabled)
     unquoted(stock, disabled, enabled)
     inline_scope(stock, enabled)
+    immediates(stock, enabled)
     ordinary_indexed(stock, enabled)
     memory_indirect(stock, enabled)
     multiline_block(stock, enabled)
@@ -917,8 +977,8 @@ def multiline_c(gcc, flags, level, use):
     check(text.count("#APP") == 1 and ".opforge" not in text and "add.l #2" in text
           and len(labels) == 3 and len(set(labels)) == 1, text)
     for option in (GCC_STRICT, GCC_INLINE):
-        error = run(*args, use, option, "-DGAS_ADD", "-c", source, "-o", "rejected.o", fail=True)
-        check(error.count("Error:") == 1 and option.split(",")[1] in error and "add.l #2" in error
+        error = run(*args, use, option, "-DGAS_EXPRESSION", "-c", source, "-o", "rejected.o", fail=True)
+        check(error.count("Error:") == 1 and option.split(",")[1] in error and "add.l #1+1" in error
               and not Path("rejected.o").exists(), error)
 
     def build(*options):
@@ -929,9 +989,11 @@ def multiline_c(gcc, flags, level, use):
     reference = build("-DGAS_REFERENCE")
     check(build("-DGAS_REFERENCE", "-DGAS_ADD") == reference, f"stock ADD controls at {level}")
     check(build(use, GCC_STRICT) == reference, f"strict multiline mismatch at {level}")
-    check(build(use, GCC_MIXED, "-DGAS_ADD") == reference, f"multiline fallback mismatch at {level}")
+    check(build(use, GCC_STRICT, "-DGAS_ADD") == reference, f"strict ADD mismatch at {level}")
+    check(build(use, GCC_MIXED, "-DGAS_EXPRESSION") == reference, f"multiline fallback at {level}")
     check(build(use, GCC_INLINE) == reference, f"inline-only multiline mismatch at {level}")
-    check(build(use, GCC_INLINE_MIXED, "-DGAS_ADD") == reference, f"inline fallback at {level}")
+    check(build(use, GCC_INLINE, "-DGAS_ADD") == reference, f"inline ADD mismatch at {level}")
+    check(build(use, GCC_INLINE_MIXED, "-DGAS_EXPRESSION") == reference, f"inline fallback at {level}")
     check(build(use, GCC_INLINE, "-fverbose-asm") == build("-DGAS_REFERENCE", "-fverbose-asm"),
           f"verbose inline block mismatch at {level}")
     print(f"PASS {level} multiline C inline assembly, local label and per-instruction fallback")
@@ -979,7 +1041,17 @@ def memory_c(gcc, flags, level, use):
         ea = r"\(a[0-7],d[0-7]\.l\*4\)" if level == "-O2" else r"\(a[0-7]\)"
         check(re.search(r"move\.l " + ea + r",d[0-7]", blocks), blocks)
         check(re.search(r"move\.l d[0-7]," + ea, blocks), blocks)
+
+        blocks = memory_program(args, use, "immediate")
+        for pattern in (r"and\.l #255,d[0-7]", r"add\.l #2,d[0-7]", r"lsl\.l #2,d[0-7]",
+                        r"eor\.l #0x80000000,d[0-7]", r"move\.l #12345,4\+_Cells",
+                        r"add\.l #2,4\+_Cells", r"move\.l #4\+_Cells,a[0-7]"):
+            check(re.search(pattern, blocks), (pattern, blocks))
+        missing = run(*args, "-nostdlib", "-Wl,-e,_seed_cell", "immediate.o",
+                      "-o", "missing-cell", fail=True)
+        check("undefined reference" in missing and "Cells" in missing, missing)
     print(f"PASS {level} GCC indirect and indexed inline operands with and without a frame pointer")
+    print(f"PASS {level} GCC i and n constraints, external destination and symbolic immediate")
 
 
 def compiler(prefix, disabled, enabled):

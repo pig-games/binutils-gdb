@@ -12,7 +12,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at 7d15eb4479b9fa4f51744f8c0c402cc8dfe2d725. Use paths without spaces.
+worktree at b4abe4dc52e961f38e63f2d2823a4049a87415ec. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -126,7 +126,8 @@ before emission. If both reject it, GAS reports the error. A wrong CPU,
 an internal API error, a malformed fixup or a later layout error always
 fails. For example, an accepted branch still needs a same-section target.
 
-Use ordinary decimal literals without leading zeros in shared syntax.
+Use decimal literals without leading zeros, or 0x and 0X for a complete
+hexadecimal immediate such as #0xff. An optional sign follows the #.
 GAS can read 010 as octal, 1b as a backward label and $10 as a symbol.
 Strict mode rejects these ambiguous forms. Fallback lets GAS interpret
 them, as well as native register aliases such as fp, MRI syntax and forms
@@ -142,6 +143,53 @@ register masks and destination displacements. Distant targets, imports and
 writable destinations keep absolute fields. Use .opforge for a fixed ABS32
 field.
 
+Integer immediates
+------------------
+
+Apollo GCC supplies the # prefix for an "i" or "n" operand. Use the
+placeholder directly, as in this simplified version of immediate.c.
+
+    __asm__ volatile ("and.l %[mask],%[value]\n\t"
+                      "add.l %[delta],%[value]\n\t"
+                      "lsl.l %[shift],%[value]"
+                      : [value] "+d" (value)
+                      : [mask] "i" (255), [delta] "n" (2), [shift] "n" (2)
+                      : "cc");
+
+Use "n" for a known number. With "i" GCC can also supply a symbolic
+address such as #4+_Cells. GAS resolves that symbol and owns the
+relocation. The fragment may contain one such field.
+
+For literal sources the fragment selects the same short forms as Apollo
+GAS. MOVE.L to Dn uses MOVEQ for -128 through 127, including values
+written as 32-bit bit patterns such as 0xffffffff. ADD and SUB use quick
+forms for 1 through 8. Explicit ADDI and SUBI retain their immediate
+extension. Shifts and rotates take counts from 1 through 8. Use one
+literal per immediate. Expressions such as #1+1 need GAS fallback.
+
+    Instruction                Bytes                    ABS32 offset
+    add.l #2,4+_Cells          54B9 0000 0000                 2
+    btst #7,_Cells             0839 0007 0000 0000            4
+    move.l #12345,4+_Cells     23FC 0000 3039 0000 0000       6
+    move.l #4+_Cells,a0        207C 0000 0000                 2
+
+These are fragment bytes before GAS applies the addends. GAS uses the
+returned offset and relaxes surrounding branches after instruction
+selection. A symbolic source never selects MOVEQ.
+
+Build immediate.c and immediate-main.c with the plain.c variables above.
+
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline \
+        -c "$examples/immediate.c" -o immediate.o
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline \
+        -c "$examples/immediate-main.c" -o immediate-main.o
+    "$cc" $flags immediate-main.o immediate.o -o immediate
+
+The caller supplies Cells, verifies the returned address and checks both
+neighbors of the updated cell. Run in a fresh directory. Expect exit 0,
+"immediate 800000a8 12347" and eight bytes in output.bin (800000A8 0000303B).
+Define CONSOLE_ONLY on the caller to skip file output.
+
 Multiline inline assembly
 -------------------------
 
@@ -149,8 +197,9 @@ multiline.c keeps five instructions and a local label in one extended
 asm block. GCC substitutes the named operands and gives every .Ldone%=
 in that block the same unique suffix. GAS binds the label and relaxes
 both forward branches. The default probe uses addq.l #2 in strict mode.
-Define GAS_ADD to use add.l #2 instead. This form needs the fallback
-switch and only that instruction falls back inside the block.
+Define GAS_ADD to exercise add.l #2 in strict mode with the same bytes.
+Define GAS_EXPRESSION to use add.l #1+1 instead. Only that instruction
+requires the fallback switch.
 
 Use the variables and working directory from the plain.c example. Build
 the caller with the stock tools and repeat with -O0 in place of -O2.
@@ -159,7 +208,7 @@ the caller with the stock tools and repeat with -O0 in place of -O2.
     "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline \
         -c "$examples/multiline.c" -o strict.o
     "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline,--opforge-gas-fallback \
-        -DGAS_ADD -c "$examples/multiline.c" -o mixed.o
+        -DGAS_EXPRESSION -c "$examples/multiline.c" -o mixed.o
     "$cc" $flags multiline-main.o strict.o -o multiline-strict
     "$cc" $flags multiline-main.o mixed.o -o multiline-mixed
 
@@ -292,9 +341,10 @@ For fixed instructions use no operands, D0-D7, A0-A7, SP, (An), (An)+,
 or the fixed scalar indexed and pointer forms above.
 Fixed 128-bit AMMX instructions can also use V0-V31 directly. Vector
 operands cannot be combined with symbolic fixups.
-Use moveq, addq or subq for literal immediates. Other immediate forms can
-be shortened by GAS. Other indexed addressing, arithmetic in displacements,
-and numeric absolute addresses are excluded.
+Literal integer sources include moves, addition, subtraction, comparison,
+AND, OR, EOR, shifts, rotates, bit operations, word and long multiplication,
+word division and CHK.W. Other indexed addressing, arithmetic in
+displacements and numeric absolute addresses are excluded.
 The extension also accepts one bare symbol or symbolic immediate source
 when the package supplies exactly one absolute 32-bit field. Explicit
 PC-relative operands and integer branches require a definition in the
@@ -1024,6 +1074,22 @@ The host verified fresh FS-UAE start and completion markers, AmigaCtl
 fixture and download digests, exit codes and both outputs. The A6000 ran
 Exec 51.3 with AmigaCtl build 11 in session 140. AmigaCtl identified the
 CPU as FPGA and supplied no core build number.
+
+Integer immediates on FS-UAE, 2027-01-02
+-----------------------------------------
+
+Apollo GCC 6.5.0b compiled immediate.c with opForge b4abe4dc,
+-m68080 and strict -Wa,--opforge-inline. The objects and linked programs
+matched the stock Apollo tools in all 24 combinations of -O0, -O1, -O2,
+-O3, -Os and -Og with frame pointer omission and verbose assembly
+independently enabled and disabled. At -O0 and -O2 the link also failed
+as expected when the caller's definition of Cells was absent.
+
+For FS-UAE the inline object stayed identical. The caller and link used
+-m68040. All four runs at -O0 and -O2 with and without a frame pointer
+completed on the emulated 68040. The host verified fresh start and
+completion markers, exit 0, "immediate 800000a8 12347" and the eight
+output bytes 80 00 00 A8 00 00 30 3B.
 
 Toolchain baseline
 ------------------

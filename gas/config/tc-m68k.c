@@ -4567,6 +4567,30 @@ opforge_check_unquoted (const char *source, size_t len)
           while (ISALNUM (p[1]) || p[1] == '_')
             ++p;
         }
+      else if (*p == '#')
+        {
+          /* Skip one C-style hex literal only in immediate position.
+             GAS retains its own meaning for dollar symbols and 1b.  */
+          const char *q = p + 1;
+          while (ISBLANK (*q))
+            ++q;
+          if (*q == '+' || *q == '-')
+            {
+              ++q;
+              while (ISBLANK (*q))
+                ++q;
+            }
+          if (*q == '0' && (q[1] == 'x' || q[1] == 'X') && ISXDIGIT (q[2]))
+            {
+              q += 2;
+              while (ISXDIGIT (*q))
+                ++q;
+              while (ISBLANK (*q))
+                ++q;
+              if (*q == ',')
+                p = q;
+            }
+        }
       else if (ISDIGIT (*p))
         {
           if (*p == '0' && ISDIGIT (p[1]))
@@ -4574,7 +4598,7 @@ opforge_check_unquoted (const char *source, size_t len)
           while (ISDIGIT (p[1]))
             ++p;
           if (ISALPHA (p[1]) || p[1] == '_')
-            return _("expected plain decimal literals in unquoted instruction");
+            return _("expected decimal literals or hexadecimal immediates");
         }
       else if (*p == '$')
         return _("ambiguous dollar sign in unquoted instruction");
