@@ -946,8 +946,25 @@ line above and all 24 bytes in output.bin.
 
     0000002A 55667788 11223344 FFFFFFF9 AABBCCDD C0DECAFE
 
-These runs cover the scalar instructions in indirect.c. Execution on a
-physical A6000 remains unverified for this probe.
+Inline memory constraints on the A6000, 2027-01-02
+--------------------------------------------------
+
+Apollo GCC 6.5.0b used binutils a0d96c9e and opForge 19a436bd with
+-Wa,--opforge-inline and no GAS fallback. Both C files and the link used
+-m68080. The objects and executables matched the stock Apollo GAS builds.
+
+    Level   Frame option              AmigaCtl job       Exit
+    -O0     -fomit-frame-pointer      0000008c00000041     0
+    -O0     -fno-omit-frame-pointer   0000008c0000004a     0
+    -O2     -fomit-frame-pointer      0000008c00000053     0
+    -O2     -fno-omit-frame-pointer   0000008c0000005c     0
+
+The physical A6000 ran all four probes in AmigaCtl build 11, session 140,
+on Exec 51.3. The host verified each fixture digest, exit code and both
+downloaded file digests. The console line and all 24 output bytes matched
+the expected values and the corresponding FS-UAE runs. These results cover
+the scalar instructions in indirect.c. AmigaCtl reported FPGA without a
+core build number.
 
 Toolchain baseline
 ------------------
