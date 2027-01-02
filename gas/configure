@@ -661,6 +661,9 @@ LEX_OUTPUT_ROOT
 LEX
 YFLAGS
 YACC
+OPFORGE_NATIVE_LIBS
+OPFORGE_ARCHIVE
+OPFORGE_CPPFLAGS
 OPCODES_LIB
 atof
 install_tooldir
@@ -817,6 +820,7 @@ with_cpu
 enable_nls
 enable_maintainer_mode
 with_system_zlib
+with_opforge
 '
       ac_precious_vars='build_alias
 host_alias
@@ -1493,6 +1497,7 @@ Optional Packages:
   --with-cpu=CPU          default cpu variant is CPU (currently only supported
                           on ARC)
   --with-system-zlib      use installed libz
+  --with-opforge=DIR      link GAS with the staged opForge static SDK
 
 Some influential environment variables:
   CC          C compiler command
@@ -14066,6 +14071,29 @@ fi
 
 
 
+
+# Check whether --with-opforge was given.
+if test "${with_opforge+set}" != set; then :
+  with_opforge=no
+fi
+OPFORGE_CPPFLAGS=
+OPFORGE_ARCHIVE=
+OPFORGE_NATIVE_LIBS=
+if test "x$with_opforge" != xno; then
+  case "$with_opforge" in
+    *" "* | yes | "") as_fn_error $? "--with-opforge requires an absolute SDK path without spaces" "$LINENO" 5 ;;
+    /*) ;;
+    *) as_fn_error $? "--with-opforge requires an absolute SDK path" "$LINENO" 5 ;;
+  esac
+  test "x$target_cpu_type" = xm68k || as_fn_error $? "opForge requires an m68k GAS target" "$LINENO" 5
+  for file in opforge.h libopforge.a native-static-libs; do
+    test -s "$with_opforge/$file" || as_fn_error $? "missing or empty $with_opforge/$file" "$LINENO" 5
+  done
+  OPFORGE_CPPFLAGS="-I$with_opforge"
+  OPFORGE_ARCHIVE="$with_opforge/libopforge.a"
+  OPFORGE_NATIVE_LIBS=`cat "$with_opforge/native-static-libs"`
+  $as_echo "#define HAVE_OPFORGE 1" >>confdefs.h
+fi
 
 ac_config_files="$ac_config_files Makefile po/Makefile.in:po/Make-in"
 

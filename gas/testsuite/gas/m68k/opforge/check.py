@@ -528,12 +528,62 @@ def inline_control_flow(stock, enabled):
             (b"1: dbra d0,1b+1", "must be even"), (b"1: dbra.l d0,1b-1", "must be even"),
             (b"1: fdbne.w d0,1b+1", "must be even"),
             (b" bra.s 2b", "same section"), (b" dbra d2,12f", "same section"),
-            (b" fbne missing", "same section"), (b" fdbne d2,other\n.data\nother: .long 1", "same section"),
+            (b" fdbne d2,other\n.data\nother: .long 1", "same section"),
             (b" bne.s after\n bsr far\n .space 122\nafter: nop\n .space 33000\nfar: nop", "out of range")]:
         for options in (INLINE, INLINE_MIXED):
             error = assemble(enabled, block(body), options=options, fail=True)
             check("unit.s:4:" in error and diagnostic in error and "\x02" not in error, (body, error))
     print("PASS inline numeric labels, fixed widths, counter and floating branches, layout and range errors")
+
+
+def host_symbols(stock, enabled):
+    def unit(body, before=b"", after=b""):
+        return (b"#NO_APP\n.text\n" + before + b"#APP\n " + body
+                + b"\n#NO_APP\n rts\n" + after)
+
+    for body, before, after in [
+            (b"move.b #K,d0\n move.w #K,d1", b".equ K,8\n", b""),
+            (b"move.w #K,d2", b".set K,-12\n", b""),
+            (b"move.l #.LC0,d0", b"", b".data\n.LC0: .long 1\n"),
+            (b"movel _count.1234,d0", b"", b".data\n_count.1234: .long 2\n"),
+            (b"lea .LC0+4(pc),a0", b".LC0: nop\n_LC0: nop\n", b""),
+            (b"move.l 4+_count.1234,d0", b"", b".data\n_count.1234: .long 2\n"),
+            (b"movel d1,d0", b"", b"")]:
+        source = unit(body, before, after)
+        for options in (STRICT, INLINE, INLINE_MIXED):
+            check(assemble(enabled, source, options=options) == assemble(stock, source),
+                  ("GAS constants and GCC names", body, options))
+    warn = ("--opforge-warn-fallback",)
+    for op in (b"bsr target", b"bra target", b"jsr target(pc)", b"lea target(pc),a0",
+               b"lea target+4(pc),a1", b"move.l target(pc),4(a0)", b"bne.w target",
+               b"fbne target"):
+        for before, after in [(b"", b""), (b".data\ntarget: .long 0\n.text\n", b""),
+                              (b"", b".data\ntarget: .long 0\n")]:
+            source = unit(op, before, after)
+            expected = assemble(stock, source)
+            for options in (STRICT, INLINE):
+                check("same section" in assemble(enabled, source, options=options, fail=True), op)
+                check(assemble(enabled, source, options=options + FALLBACK) == expected,
+                      ("nonlocal Hunk relocation", op, options, before, after))
+            obj, message = assemble(enabled, source, options=INLINE_MIXED + warn)
+            check(obj == expected[0] and message.count("opForge fallback") == 1, (op, message))
+    # Untyped runtime errors must never trigger the native retry.
+    message = assemble(enabled, unit(b"swap a0"), options=INLINE_MIXED + warn, fail=True)
+    check("--opforge-inline" in message and "opForge fallback" not in message, message)
+    source = unit(b"move.b #K+1,d0", b".equ K,8\n")
+    obj, message = assemble(enabled, source, options=INLINE_MIXED + warn)
+    check(obj == assemble(stock, source)[0] and message.count("opForge fallback") == 1, message)
+    source = unit(b"move.l #1+2,d0\n nop")
+    obj, message = assemble(enabled, source, options=INLINE_MIXED + warn)
+    check(obj == assemble(stock, source)[0] and message.count("opForge fallback") == 1
+          and "move.l #1+2,d0" in message, message)
+    check("requires" in run(enabled, *INLINE, *warn, "unit.s", fail=True), source)
+    source = unit(b"bne here\n nop\nhere: nop")
+    check(assemble(enabled, source, options=INLINE_MIXED + warn)
+          == assemble(stock, source.replace(b"bne", b"jne")), "local relaxation must stay active")
+    for body in (b'.opforge "bsr target"', b'.opforge "lea target(pc),a0"'):
+        check("same section" in assemble(enabled, unit(body), options=INLINE_MIXED, fail=True), body)
+    print("PASS absolute constants, GCC names, opt-in relocation policy and fallback warnings")
 
 
 def unquoted(stock, disabled, enabled):
@@ -571,8 +621,6 @@ def unquoted(stock, disabled, enabled):
         # A quoted request is always strict. Late errors cannot retry
         # after a relaxation decision, even if ordinary GAS accepts the line.
         for source, reason in [(b'.opforge "move.l #1+2,d0"', ".opforge at instruction column"),
-                               (b"bsr _External", "same section"),
-                               (b"lea _External(pc),a0", "same section"),
                                (b"bra here-2147483647", "out of range")]:
             error = assemble(enabled, b".text\nhere: " + source + b"\n", fail=True, options=mode)
             check("unit.s:2:" in error and reason in error, (source, error))
@@ -693,8 +741,9 @@ def inline_scope(stock, enabled):
         check("--opforge-inline requires the 68080 target" in error, error)
         error = assemble(enabled, body + b'.opforge "add.l #1+1,d0"\n', fail=True, options=mode)
         check(".opforge at instruction column" in error, error)
-        error = assemble(enabled, body + app(b"\tbra _Missing\n"), fail=True, options=mode)
-        check("same section" in error, error)
+    missing = body + app(b"\tbra _Missing\n")
+    check("same section" in assemble(enabled, missing, fail=True, options=INLINE), missing)
+    check(assemble(enabled, missing, options=INLINE_MIXED)[0], missing)
     print("PASS inline-only scope, compiler instructions, nested input and labels across blocks")
 
 
@@ -1022,6 +1071,7 @@ def direct(disabled, enabled, prefix):
     pc_relative(stock, enabled)
     integer_branches(stock, enabled)
     inline_control_flow(stock, enabled)
+    host_symbols(stock, enabled)
     unquoted(stock, disabled, enabled)
     inline_scope(stock, enabled)
     immediates(stock, enabled)

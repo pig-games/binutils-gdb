@@ -12,7 +12,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at 5da90780813063bfb014ac4668af67085c32e330. Use paths without spaces.
+worktree at e372e87c699f1e5687d7d1ce25cc61eaa67d0bba. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -61,7 +61,11 @@ Keep bin/as in a separate directory and preserve the applicable licenses
 and corresponding sources for both projects. Check host dependencies with
 otool -L or readelf -d. No libopforge shared object is needed. The intermediate
 rust/ directory in the build tree can be discarded after linking. Use a fresh
-directory to change build settings.
+directory to change build settings. The helper supplies
+--with-opforge=DIR to configure, with an absolute path to the staged
+opforge.h, libopforge.a and native-static-libs. Keep those three files
+together in the build tree. Rebuilding with make all-gas uses the same
+settings without any exported flags. The default is --without-opforge.
 
 Ordinary inline assembly from C
 -------------------------------
@@ -78,7 +82,16 @@ Choose at most one scope. Both are strict by default. To allow GAS to try
 an unsupported instruction inside an asm block, pass
 -Wa,--opforge-inline,--opforge-gas-fallback. Fallback also works with
 --opforge and requires one of the two scopes. The disabled build accepts
-none of these switches.
+none of these switches. Add --opforge-warn-fallback to report every
+native retry and every nonlocal GAS relocation selected by fallback.
+It requires --opforge-gas-fallback. Internal errors, missing packages,
+inconsistent reports and ambiguous resolver failures stop assembly.
+
+Strict mode targets hand-written inline blocks. It accepts movel, GCC
+local constants such as #.LC0 and private names such as _count.1234.
+GAS substitutes an already-defined absolute constant in a simple
+immediate such as move.b #K,d0 after .equ K,8. Expressions can require
+fallback. Whole-file coverage of arbitrary compiler output is incomplete.
 
 Apollo GCC normally starts the file with #NO_APP. GAS recognizes #APP
 blocks and resumes native assembly at #NO_APP. This also works with the
@@ -138,8 +151,8 @@ explicit .opforge string for opForge-specific literal syntax.
 Inside the selected scope opForge takes precedence even for mnemonics
 GAS knows. For example, move.l 0(a0),d0 retains its displacement word
 and an unsized bne can relax to a byte. A bare address such as jsr local
-is still unsized in ordinary GAS source. When the GAS opcode and operand
-tables allow PC-relative addressing, GAS can shorten it while preserving
+is still unsized in ordinary GAS source. When the fragment report allows
+a PC-relative field, GAS can shorten the instruction while preserving
 register masks and destination displacements. Distant targets, imports and
 writable destinations keep absolute fields. Use .opforge for a fixed ABS32
 field.
@@ -573,7 +586,8 @@ Absolute fields and extension words
 The displacement in the first MOVE precedes the address. In the second
 it follows the address. MOVEM places its register mask before the address.
 The four ABS32 fields therefore start at instruction-relative offsets
-4, 2, 4 and 2. The package supplies these offsets. GAS checks that the
+4, 2, 4 and 2. The package supplies these offsets. The fragment width
+mask tells GAS which fields may shorten to d16(PC). GAS checks that the
 field is word-aligned, in bounds and zero, copies the entire instruction
 and records one fixup relative to the current frag. A preceding branch
 can change size without invalidating the relocation.
@@ -582,7 +596,7 @@ The same contract covers other package forms such as CMP.L, AND.W, BTST,
 PEA, JSR and JMP with a symbolic absolute address. A byte or word memory
 access still uses a long address. A MOVEM mask may contain multiple
 registers and ranges. No instruction can request a second relocation,
-even to the same symbol. Use ordinary GAS for external branches.
+even to the same symbol. Use mixed mode or GAS for external branches.
 
 The absolute.c probe uses one compiler-selected MOVEM register. With -O2,
 GCC can reuse a base register for repeated memory operands. The probe
@@ -638,9 +652,16 @@ symbol + addend - (instruction address + offset) against the final signed
 the original PC base. Its displacement starts two bytes later. A trailing
 word moves with the widened field. No import is needed.
 
-Undefined, weak, absolute and cross-section targets are rejected. The
+Strict mode rejects undefined, weak, absolute and cross-section targets.
+With explicit fallback, a named nonlocal Bcc, BRA, BSR, FBcc or PC-relative
+EA uses the native Hunk relocation. The assembler records that permission
+before emission. Once GAS knows the section, an unsized nonlocal branch
+uses the SDK word default. A PC-relative EA follows native GAS sizing.
+Local references still relax with full range checks. Numeric labels,
+counter branches and quoted .opforge instructions still require local
+resolution. Always verify final reach when using a linker relocation. The
 tested Apollo linker reported out-of-range text-to-data relocations yet
-returned success. Forced widths are also excluded. The stock assembler
+returned success. Forced PC-relative EA widths are excluded. The stock assembler
 silently truncated a forced word displacement in the distant case. The
 same-section rule applies to .opforge PC-relative operands and branches.
 Ordinary GAS and ABS32 references retain their existing behavior.
@@ -693,7 +714,7 @@ Use unsuffixed BRA, BSR, BHI, BLS, BCC, BCS, BNE, BEQ, BVC, BVS, BPL,
 BMI, BGE, BLT, BGT or BLE. BHS and BLO are aliases for BCC and BCS.
 Targets accept the same signed addends as ABS32. A branch can also use
 a case-sensitive .L name followed by one or more ASCII letters, digits
-or underscores, including GCC's .L2. The target must be defined in the
+or underscores, including GCC's .L2. In strict mode the target must be defined in the
 same section and cannot be weak. GAS resolves 1f to the next definition
 of 1 and 1b to the preceding definition, even across #APP boundaries.
 Use a decimal number from 0 to 2147483647 without leading zeros and a

@@ -323,12 +323,18 @@ input_scrub_include_sb (sb *from, char *position, enum expansion expansion)
       /* Add the sentinel required by read.c.  */
       sb_add_char (&from_sb, '\n');
     }
+#ifdef TC_TRACK_INSERTED_QUOTE
+  /* Quote tracking needs the correct buffer base during scrubbing.  */
   sb_index = 1;
+#endif
   sb_scrub_and_add_sb (&from_sb, from);
 
   /* Make sure the parser looks at defined contents when it scans for
      e.g. end-of-line at the end of a macro.  */
   sb_terminate (&from_sb);
+#ifndef TC_TRACK_INSERTED_QUOTE
+  sb_index = 1;
+#endif
 
   /* These variables are reset by input_scrub_push.  Restore them
      since we are, after all, still at the same point in the file.  */

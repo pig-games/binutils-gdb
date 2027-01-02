@@ -1019,6 +1019,31 @@ if test "$ac_cv_header_sys_stat_h" = yes; then
 fi
 
 
+AC_ARG_WITH([opforge],
+  [AS_HELP_STRING([--with-opforge=DIR], [link GAS with the staged opForge static SDK])],
+  [], [with_opforge=no])
+OPFORGE_CPPFLAGS=
+OPFORGE_ARCHIVE=
+OPFORGE_NATIVE_LIBS=
+if test "x$with_opforge" != xno; then
+  case "$with_opforge" in
+    *" "* | yes | "") AC_MSG_ERROR([--with-opforge requires an absolute SDK path without spaces]) ;;
+    /*) ;;
+    *) AC_MSG_ERROR([--with-opforge requires an absolute SDK path]) ;;
+  esac
+  test "x$target_cpu_type" = xm68k || AC_MSG_ERROR([opForge requires an m68k GAS target])
+  for file in opforge.h libopforge.a native-static-libs; do
+    test -s "$with_opforge/$file" || AC_MSG_ERROR([missing or empty $with_opforge/$file])
+  done
+  OPFORGE_CPPFLAGS="-I$with_opforge"
+  OPFORGE_ARCHIVE="$with_opforge/libopforge.a"
+  OPFORGE_NATIVE_LIBS=`cat "$with_opforge/native-static-libs"`
+  AC_DEFINE([HAVE_OPFORGE], [1], [Define for the optional opForge fragment API.])
+fi
+AC_SUBST([OPFORGE_CPPFLAGS])
+AC_SUBST([OPFORGE_ARCHIVE])
+AC_SUBST([OPFORGE_NATIVE_LIBS])
+
 dnl Required for html, pdf, install-pdf and install-html targets.
 AC_SUBST(datarootdir)
 AC_SUBST(docdir)

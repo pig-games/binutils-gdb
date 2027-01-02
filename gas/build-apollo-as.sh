@@ -9,7 +9,7 @@ fi
 src=$(cd "$(dirname "$0")/.." && pwd)
 mkdir "$1"
 out=$(cd "$1" && pwd)
-unset OPFORGE_CPPFLAGS OPFORGE_ARCHIVE OPFORGE_NATIVE_LIBS
+opforge=--without-opforge
 if [ "$#" = 2 ]; then
     root=$(cd "$2" && pwd)
     # Use the archive explicitly even if a shared library is present.
@@ -18,14 +18,11 @@ if [ "$#" = 2 ]; then
         cat "$log" >&2
         exit 1
     fi
-    OPFORGE_CPPFLAGS="-DHAVE_OPFORGE -I$root/crates/opforge-ffi"
-    OPFORGE_ARCHIVE="$out/rust/release-ffi/libopforge.a"
-    OPFORGE_NATIVE_LIBS=$(sed -n 's/^.*native-static-libs: //p' "$log" | tail -1)
-    test -s "$OPFORGE_ARCHIVE" && test -n "$OPFORGE_NATIVE_LIBS" || {
-        echo "Missing archive or native linker flags. See $log" >&2
-        exit 1
-    }
-    export OPFORGE_CPPFLAGS OPFORGE_ARCHIVE OPFORGE_NATIVE_LIBS
+    sdk="$out/opforge"
+    mkdir "$sdk"
+    cp "$root/crates/opforge-ffi/opforge.h" "$out/rust/release-ffi/libopforge.a" "$sdk/"
+    sed -n 's/^.*native-static-libs: //p' "$log" | tail -1 > "$sdk/native-static-libs"
+    opforge="--with-opforge=$sdk"
 fi
 cd "$out"
 # This fork's Amiga BFD passes bfd_size_type* where the API takes unsigned long*.
@@ -36,7 +33,7 @@ case $(uname -s) in
         export CFLAGS
         ;;
 esac
-"$src/configure" --prefix="$out/stage" --target=m68k-amigaos \
+"$src/configure" --prefix="$out/stage" --target=m68k-amigaos "$opforge" \
     --disable-nls --disable-werror --disable-gdb --disable-sim --disable-gprof \
     --disable-ld --disable-binutils --disable-gold --disable-plugins --with-system-zlib
 make -j"${JOBS:-4}" MAKEINFO=true all-gas
