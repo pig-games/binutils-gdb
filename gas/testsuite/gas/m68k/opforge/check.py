@@ -162,6 +162,8 @@ def absolute_fields(stock, enabled):
             (b"move.l 4(a0),_External-4", "23e8 0004", -4, ""),
             (b"move.l -8+_External,12(a1)", "2379", -8, "000c"),
             (b"move.l #_External+8,-16(a0)", "217c", 8, "fff0"),
+            (b"movem.l d2-d4/a2-a3,4+_External", "48f9 0c1c", 4, ""),
+            (b"movem.l _External-4,d0/d2/a0-a1", "4cf9 0305", -4, ""),
             (b"movem.l d0-d3,_External+8", "48f9 000f", 8, ""),
             (b"movem.w _External-4,a1-a3", "4cb9 0e00", -4, ""),
             (b"cas.l d0,d1,_External", "0ef9 0040", 0, ""),
@@ -336,6 +338,7 @@ def pc_extensions(compare, enabled):
     # The register mask moves the architectural PC forward to byte 4.
     # A trailing destination word increases the distance to forward targets.
     for insn, head, wide, tail, pc in [
+            (b"movem.l %s(pc),d2-d4/a2-a3", "4cfa 0c1c", "4cfb 0c1c 0170", "", 4),
             (b"movem.l %s(pc),d0-d3", "4cfa 000f", "4cfb 000f 0170", "", 4),
             (b"move.l %s(pc),-12(a1)", "237a", "237b 0170", "fff4", 2)]:
         for disp, encoded in [(32767, "7fff"), (32768, "0000 8004")]:
@@ -559,8 +562,10 @@ def inline_scope(stock, enabled):
     for mode in (INLINE, INLINE_MIXED, INLINE_MIXED[::-1]):
         check(assemble(enabled, source, options=mode) == reference, ("inline boundaries", mode))
     check(assemble(enabled, source) == assemble(stock, source) != reference, "default changed")
-    check("move.l d0,a0" in assemble(enabled, source, options=STRICT, fail=True),
-          "whole-file scope changed")
+    # Both modes now accept MOVE to An. The GAS-only PEA after the
+    # final #NO_APP must still fail in whole-file mode.
+    error = assemble(enabled, source, options=STRICT, fail=True)
+    check(error.count("Error:") == 1 and "pea 2.w" in error, ("whole-file scope", error))
 
     # -fverbose-asm omits the initial #NO_APP. Exercise both the raw GCC
     # path and the normal scrubber, including a split marker, a multi-buffer
@@ -612,6 +617,70 @@ def inline_scope(stock, enabled):
         error = assemble(enabled, body + app(b"\tbra _Missing\n"), fail=True, options=mode)
         check("same section" in error, error)
     print("PASS inline-only scope, compiler instructions, nested input and labels across blocks")
+
+
+def register_operands(stock, enabled):
+    head = b"#NO_APP\n\t.text\n\t.globl before,after\nbefore:\n#APP\n"
+    tail = b"#NO_APP\nafter:\n\trts\n"
+
+    def block(forms):
+        return head + b"".join(b"\t%s\n" % form for form in forms) + tail
+
+    forms = [
+        b"move.l d0,a0", b"movea.l d0,a0", b"move.w d0,sp", b"lea.l -12(sp),a3",
+        b"movem.l d2-d4/a2-a3,-(sp)", b"movem.l (sp)+,d2-d4/a2-a3",
+        b"movem.w (a1)+,d1/d3/a6", b"movem.l d0-d3,(a0)",
+        b"movem.l d2-d4/a2-a3,(a0,d1.l*4)", b"movem.l 8(a1),d2-d4/a2-a3",
+        b"movem.l d2-d4/a2-a3,([4,sp],8)", b"movem.l 4+_Cells,d2-d4/a2-a3",
+        b"movem.l after(pc),d0/d2/a0-a1", b"mulu.l d0,d1:d2", b"muls.l (a0),d3:d2",
+        b"divu.l 6(a3,d2.l*4),d6:d3", b"divs.l #5,d4:d3", b"divul.l #4,d0:d1",
+        b"divsl.l d1,d3:d2", b"cas2.l d1:d2,d3:d4,(a0):(a1)",
+    ]
+    for op in (b"move", b"add", b"sub", b"cmp"):
+        for size in (b"w", b"l"):
+            for src in (b"d2", b"(a1)", b"(a1)+", b"-(sp)", b"4(a1,d3.l*2)",
+                        b"#12345", b"_Cells+4", b"after(pc)"):
+                forms.append(op + b"." + size + b" " + src + b",a0")
+    source = block(forms)
+    expected = assemble(stock, source)
+    check(not expected[1] and bytes.fromhex("2040 2040 3e40 47ef fff4 48e7 3830 4cdf 0c1c")
+          in expected[0], expected)
+    for mode in ((), INLINE, INLINE_MIXED):
+        check(assemble(enabled, source, options=mode) == expected, ("register operands", mode))
+
+    # Stock GAS can treat high register names as external symbols. The
+    # selected opForge scope uses the current 68080 package instead.
+    banked = block([b"add.l d8,d9", b"add.l e0,d9", b"mulu.l d17,d31:d19",
+                    b"cmp.l a15,d24", b"movex.l b0,d25", b"move2.w (a8)+,.pair(d10,d25)",
+                    b"maac.l 6(a8),d17,acc0", b"movec d1,acc1"])
+    code = bytes.fromhex("7105 d280 7105 d280 4c01 369f 710f c187 0e88 11d0"
+                         " 0e58 2571 4c28 11a0 0006 4e7b 181d 4e75")
+    for mode in (INLINE, INLINE_MIXED):
+        obj, warnings = assemble(enabled, banked, options=mode)
+        check(not warnings and code in obj, ("banked registers", mode))
+    for bad in (b"move.b d0,a0", b"movem.l d0/d0,-(sp)", b"movem.l d0-d8,-(sp)",
+                b"movem.l d0/a1,(sp)+", b"movem.l d0/_bad,_Table", b"movem.l d0-d2/d1,(a0)",
+                b"mulu.l d0,d1:d1", b"mulu.l d0,d1/d2", b"divu.l d0,d1:_sym",
+                b"mulu.l d0,d1:a2", b"mulu.l d0,d1:d2:d3", b"move.l d0,a8",
+                b"add.l d15,(a8)", b"movem.l d0/d1,(a8)", b"move.l _Cells,d8"):
+        error = assemble(enabled, block([bad]), options=INLINE, fail=True)
+        check("--opforge-inline" in error and bad.decode() in error, (bad, error))
+    # A single-result divide has no remainder register on the current
+    # core. The stock SDK repeats D2 in the low bits of the extension.
+    single = block([b"divu.l #5,d2"])
+    obj, warnings = assemble(enabled, single, options=INLINE)
+    check(not warnings and bytes.fromhex("4c7c 2000 0000 0005 4e75") in obj,
+          "current single-result divide")
+    check(bytes.fromhex("4c7c 2002 0000 0005 4e75") in assemble(stock, single)[0],
+          "stock single-result divide")
+    # The current 68080 encoder rejects memory indirection for long
+    # arithmetic. An explicit fallback can still request stock GAS.
+    indirect = block([b"divu.l ([4,sp],8),d1:d2"])
+    error = assemble(enabled, indirect, options=INLINE, fail=True)
+    check("memory-indirect" in error and "--opforge-inline" in error, error)
+    check(assemble(enabled, indirect, options=INLINE_MIXED) == assemble(stock, indirect),
+          "explicit fallback for memory-indirect pair")
+    print("PASS inline address aliases, MOVEM masks, register pairs and 68080 register banks")
 
 
 def immediates(stock, enabled):
@@ -876,6 +945,7 @@ def direct(disabled, enabled, prefix):
     unquoted(stock, disabled, enabled)
     inline_scope(stock, enabled)
     immediates(stock, enabled)
+    register_operands(stock, enabled)
     ordinary_indexed(stock, enabled)
     memory_indirect(stock, enabled)
     multiline_block(stock, enabled)
@@ -999,7 +1069,7 @@ def multiline_c(gcc, flags, level, use):
     print(f"PASS {level} multiline C inline assembly, local label and per-instruction fallback")
 
 
-def memory_program(args, use, name):
+def inline_program(args, use, name):
     source = HERE / (name + ".c")
     run(*args, "-S", source, "-o", name + ".s")
     text = Path(name + ".s").read_text()
@@ -1013,15 +1083,15 @@ def memory_program(args, use, name):
         return tuple(Path(file).read_bytes() for file in (name + ".o", name + "-main.o", name))
 
     reference = build()
-    check(build(use, GCC_INLINE) == reference, ("strict memory object or executable", name, args))
+    check(build(use, GCC_INLINE) == reference, ("strict inline object or executable", name, args))
     return blocks
 
 
-def memory_c(gcc, flags, level, use):
+def inline_operands_c(gcc, flags, level, use):
     for frame, base, first, second in (("-fomit-frame-pointer", "sp", 4, 8),
                                         ("-fno-omit-frame-pointer", "a5", 8, 12)):
         args = [gcc, *flags, level, frame]
-        blocks = memory_program(args, use, "indirect")
+        blocks = inline_program(args, use, "indirect")
         p, q = f"[{first},{base}]", f"[{second},{base}]"
         check(f"add.l ({q})," in blocks, (frame, blocks))
         if level == "-O2":
@@ -1035,14 +1105,20 @@ def memory_c(gcc, flags, level, use):
         else:
             check(re.search(r"move\.l \(a[0-7]\),d[0-7]", blocks), blocks)
 
-        blocks = memory_program(args, use, "indexed")
+        blocks = inline_program(args, use, "indexed")
         check(re.search(r"move\.l 8\(a[0-7],d[0-7]\.l\*4\),d[0-7]", blocks), blocks)
         check(re.search(r"add\.l 128\(a[0-7],d[0-7]\.w\*4\),d[0-7]", blocks), blocks)
         ea = r"\(a[0-7],d[0-7]\.l\*4\)" if level == "-O2" else r"\(a[0-7]\)"
         check(re.search(r"move\.l " + ea + r",d[0-7]", blocks), blocks)
         check(re.search(r"move\.l d[0-7]," + ea, blocks), blocks)
 
-        blocks = memory_program(args, use, "immediate")
+        blocks = inline_program(args, use, "registers")
+        for pattern in (r"movem\.l d2-d4/a2-a3,-\(sp\)", r"move\.l d[0-7],a2",
+                        r"move\.l d[0-7],a3", r"mulu\.l d4,d3:d2", r"divu\.l 4\(a2\),d3:d2",
+                        r"movem\.l \(sp\)\+,d2-d4/a2-a3"):
+            check(re.search(pattern, blocks), (pattern, blocks))
+
+        blocks = inline_program(args, use, "immediate")
         for pattern in (r"and\.l #255,d[0-7]", r"add\.l #2,d[0-7]", r"lsl\.l #2,d[0-7]",
                         r"eor\.l #0x80000000,d[0-7]", r"move\.l #12345,4\+_Cells",
                         r"add\.l #2,4\+_Cells", r"move\.l #4\+_Cells,a[0-7]"):
@@ -1051,6 +1127,7 @@ def memory_c(gcc, flags, level, use):
                       "-o", "missing-cell", fail=True)
         check("undefined reference" in missing and "Cells" in missing, missing)
     print(f"PASS {level} GCC indirect and indexed inline operands with and without a frame pointer")
+    print(f"PASS {level} GCC address aliases, register lists and paired arithmetic")
     print(f"PASS {level} GCC i and n constraints, external destination and symbolic immediate")
 
 
@@ -1065,7 +1142,7 @@ def compiler(prefix, disabled, enabled):
     for level in ("-O0", "-O2"):
         plain_c(gcc, flags, level, use, enabled)
         multiline_c(gcc, flags, level, use)
-        memory_c(gcc, flags, level, use)
+        inline_operands_c(gcc, flags, level, use)
         probe_link(gcc, flags, level, use, "fixed", "_transform")
         probe_link(gcc, flags, level, use, "external", "_External", "_address")
         probe_link(gcc, flags, level, use, "addends", "_Table", "_second")

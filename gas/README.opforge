@@ -12,7 +12,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at b4abe4dc52e961f38e63f2d2823a4049a87415ec. Use paths without spaces.
+worktree at 9ff44f256ad00cf9224714c86f175e28c2f277ed. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -36,8 +36,8 @@ exported symbol offsets, absolute relocations before and after extension
 words, signed addends, odd-address warnings, integer branches at all three
 widths, cascading relaxation, signed range limits, invalid inputs, strict
 and mixed assembly, inline scope across nested inputs and branches, fixed
-indexed and memory-indirect addressing, and rejection of the extension in
-the disabled build.
+indexed and memory-indirect addressing, address-register aliases, MOVEM
+lists, register pairs and rejection of the extension in the disabled build.
 
 With the Apollo SDK installed, run the full suite from the same directory.
 It uses the SDK assembler as an independent reference, checks labels with
@@ -142,6 +142,55 @@ tables allow PC-relative addressing, GAS can shorten it while preserving
 register masks and destination displacements. Distant targets, imports and
 writable destinations keep absolute fields. Use .opforge for a fixed ABS32
 field.
+
+Address registers, lists and pairs
+----------------------------------
+
+For a word or long destination in A0-A7 or SP, write MOVE, ADD, SUB or CMP.
+The fragment selects the corresponding address operation. For example,
+move.l d0,a0 and movea.l d0,a0 both produce 2040. ADD and SUB with small
+immediates can still select quick forms. LEA.L also works as LEA.
+
+Use slash-separated lists of D0-D7 and A0-A7 (including SP) for MOVEM.
+Ranges ascend within one register class. Avoid duplicates. The encoder
+reverses the mask for predecrement. The same list can restore registers
+using postincrement. For example, registers.c uses
+
+    movem.l d2-d4/a2-a3,-(sp)     | 48E7 3830
+    movem.l (sp)+,d2-d4/a2-a3     | 4CDF 0C1C
+
+Use a colon for pairs. MULU.L d4,d3:d2 writes the high product to d3
+and the low product to d2. DIVU.L 4(a2),d3:d2 divides the combined value,
+returning the remainder in d3 and the quotient in d2. The current 68080
+encoder rejects memory-indirect sources such as ([4,sp],8) for these
+operations. Ordinary indexed sources such as 6(a3,d2.l*4) work.
+
+In the selected scope, explicit D8-D31 and their E0-E23 aliases denote
+opForge registers in supported fixed operations. For example, the code
+for add.l d8,d9 is 7105 D280. Stock GAS may treat high register names as
+symbols. Avoid using these names for symbols inside opForge blocks.
+GCC still chooses its own registers for constraints. A8-A15 (B0-B7) are
+available in supported forms such as movex.l a8,d25. Use the opForge
+pair syntax for MOVE2, for example move2.w (a8)+,.pair(d10,d25).
+Keep extended registers out of MOVEM lists, indexes and relocatable
+instructions.
+
+Build the C probe with the variables from the plain.c example.
+
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline \
+        -c "$examples/registers.c" -o registers.o
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline \
+        -c "$examples/registers-main.c" -o registers-main.o
+    "$cc" $flags registers-main.o registers.o -o registers
+
+The block copies both GCC inputs before reusing data registers. It saves
+and restores its scratch registers and SP. The caller checks both halves
+of 0x80000001 times 3, then the quotient and remainder after division by
+7. Expect exit 0 and the following line. The four values are also written
+in order as big-endian longwords to output.bin unless the caller was
+compiled with -DCONSOLE_ONLY.
+
+    registers 80000003 00000001 36db6db7 00000002
 
 Integer immediates
 ------------------
@@ -338,12 +387,13 @@ EOF, preserving GAS recovery for ordinary strings and nested inputs.
 opForge checks the mnemonic, size and operand combination.
 For fixed instructions use no operands, D0-D7, A0-A7, SP, (An), (An)+,
 -(An), a signed literal displacement from An or SP (-32768 to 32767),
-or the fixed scalar indexed and pointer forms above.
+or the fixed scalar indexed and pointer forms above. The register lists,
+pairs and extended registers described above also work in supported forms.
 Fixed 128-bit AMMX instructions can also use V0-V31 directly. Vector
 operands cannot be combined with symbolic fixups.
 Literal integer sources include moves, addition, subtraction, comparison,
-AND, OR, EOR, shifts, rotates, bit operations, word and long multiplication,
-word division and CHK.W. Other indexed addressing, arithmetic in
+AND, OR, EOR, shifts, rotates, bit operations, word and long multiplication
+and division, and CHK.W. Other indexed addressing, arithmetic in
 displacements and numeric absolute addresses are excluded.
 The extension also accepts one bare symbol or symbolic immediate source
 when the package supplies exactly one absolute 32-bit field. Explicit
@@ -371,6 +421,11 @@ Single-result MULS.L and MULU.L leave the low six extension bits clear.
 For D1,D2 the encodings are 4C01 2800 and 4C01 2000 respectively.
 The regression suite verifies the exact words and compares each complete
 object with the ordinary GAS reference.
+
+Single-result DIVU.L and DIVS.L also use the current 68080 encoding.
+For divu.l #5,d2 opForge emits 4C7C 2000 0000 0005. The stock SDK repeats
+D2 in the low bits and emits 4C7C 2002 0000 0005. The suite checks these
+separately. The register probe uses a distinct pair instead.
 
 In ordinary GAS use jne for automatic branch sizing. In opForge assembly
 use bne. Native GAS in this fork aliases bne to bne.w. In a standalone
@@ -524,8 +579,8 @@ can change size without invalidating the relocation.
 
 The same contract covers other package forms such as CMP.L, AND.W, BTST,
 PEA, JSR and JMP with a symbolic absolute address. A byte or word memory
-access still uses a long address. A MOVEM mask may be a single register
-or one register range. No instruction can request a second relocation,
+access still uses a long address. A MOVEM mask may contain multiple
+registers and ranges. No instruction can request a second relocation,
 even to the same symbol. Use ordinary GAS for external branches.
 
 The absolute.c probe uses one compiler-selected MOVEM register. With -O2,
@@ -568,8 +623,8 @@ A typical C global in .data needs the ABS32 forms instead.
 
 Use X(pc) as the first or sole operand with a supported effective address.
 Examples include MOVE, MOVEA, MOVEM, LEA, PEA, JMP, JSR, arithmetic,
-logical operations, comparisons and TST. MOVEM accepts a single register
-or a range. The package also supports the 68080 unary CLR and NOT forms.
+logical operations, comparisons and TST. MOVEM accepts mixed register
+lists. The package also supports the 68080 unary CLR and NOT forms.
 The latter two use vasm reference bytes in check.py.
 
 The opForge relaxable fragment API supplies a mode 7.2 template, byte
