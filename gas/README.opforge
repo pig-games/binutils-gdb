@@ -1235,6 +1235,28 @@ of output.bin for each run.
 This run covered scalar instructions on FS-UAE only. A6000 execution and
 68080-specific register extensions remain unverified by this probe.
 
+Phase 4 inline control flow on FS-UAE, 2027-01-02
+-------------------------------------------------
+
+Apollo GCC 6.5.0b compiled control.c with binutils f5d10ba7 and opForge
+5da90780 using -m68080 and -Wa,--opforge-inline without GAS fallback.
+The inline object was identical to the one in the full 68080 build.
+Only control-main.c and the link used -m68040 for FS-UAE. Each executable
+matched its stock Apollo counterpart byte for byte.
+
+All four runs on the emulated 68040 exited zero at -O0 and -O2 with
+both -fomit-frame-pointer and -fno-omit-frame-pointer. Counts 0, 1 and
+7 exercised the zero-count skip, DBRA loop and repeated numeric labels
+with explicit branch widths. The sign bit sent 0x80000000 through the
+asm goto path. The host verified fresh start and completion markers,
+exit status, console output and all 16 bytes of output.bin for each run.
+
+    control 00000001 00000004 00000016 80000000
+    00 00 00 01 00 00 00 04 00 00 00 16 80 00 00 00
+
+Floating-point branches, banked registers and 68080 long counters had
+assembly and layout checks only. This batch did not use the A6000.
+
 Toolchain baseline
 ------------------
 
