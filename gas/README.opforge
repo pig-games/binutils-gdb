@@ -998,6 +998,33 @@ matched the stock Apollo tools byte for byte in all 24 combinations of
 assembly independently enabled and disabled. At -O0 and -O2 the builds
 with a -m68040 caller and a -m68080 inline body also matched.
 
+Indexed addressing on FS-UAE and the A6000, 2027-01-02
+-------------------------------------------------------
+
+All eight runs passed with binutils 9bb5b8aa and opForge 7d15eb44 using
+-Wa,--opforge-inline without GAS fallback. Each pair used the same
+-m68080 object for indexed.c. The caller and link used -m68040 for
+FS-UAE's emulated 68040 and -m68080 for the physical A6000.
+
+    Level   Frame option              FS-UAE exit   AmigaCtl job       A6000 exit
+    -O0     -fomit-frame-pointer           0        0000008c0000006b       0
+    -O0     -fno-omit-frame-pointer        0        0000008c00000074       0
+    -O2     -fomit-frame-pointer           0        0000008c0000007d       0
+    -O2     -fno-omit-frame-pointer        0        0000008c00000086       0
+
+At -O2 GCC used scaled indexes for both the "m" load and the "=m" store.
+At both levels indexed_sum exercised brief and full extensions, including
+a signed word index of -1. Every run printed the same line and wrote the
+same 12 bytes to output.bin, shown as three big-endian longwords.
+
+    indexed 12345678 aabbccdd 42
+    12345678 AABBCCDD 0000002A
+
+The host verified fresh FS-UAE start and completion markers, AmigaCtl
+fixture and download digests, exit codes and both outputs. The A6000 ran
+Exec 51.3 with AmigaCtl build 11 in session 140. AmigaCtl identified the
+CPU as FPGA and supplied no core build number.
+
 Toolchain baseline
 ------------------
 
