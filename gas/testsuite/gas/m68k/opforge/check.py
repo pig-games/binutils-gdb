@@ -609,6 +609,47 @@ def inline_scope(stock, enabled):
     print("PASS inline-only scope, compiler instructions, nested input and labels across blocks")
 
 
+def ordinary_indexed(stock, enabled):
+    head = b"#NO_APP\n\t.text\n\t.globl before,after\nbefore:\n#APP\n"
+    tail = b"#NO_APP\nafter:\n\trts\n"
+    forms = [
+        b"move.l (a0,d0.l*4),d1", b"move.l 8(a0,d0.l*4),d1", b"move.w (a1,d2.w*2),d3",
+        b"move.b (-128,sp,a3.w*8),d2", b"move.l d1,(127,a2,d7.l)",
+        b"move.l -129(a0,d1.l*4),d1", b"move.l (128,a0,d1.l*4),d1",
+        b"move.l (a0,d0.l*4),(a1,d0.l*4)", b"move.l (a0,d0.l*4),([4,sp],4)",
+        b"add.l 128(a0,d2.w*4),d0", b"addq.l #1,(a0,d1.l*4)", b"lea (a2,sp.l*2),a1",
+    ]
+    for offset in (-2147483648, -32769, -32768, 0, 32767, 32768, 2147483647):
+        forms.append(b"move.l (%d,a4,d1.w*1),d2" % offset)
+    source = head + b"".join(b"\t%s\n" % s for s in forms) + tail
+    expected = assemble(stock, source)
+    check(not expected[1] and bytes.fromhex("2230 0c00 2230 0c08 3631 2200 1437 b680"
+                                           " 2581 787f 2230 1d20 ff7f 2230 1d20 0080")
+          in expected[0], expected)
+    for mode in ((), INLINE, INLINE_MIXED):
+        check(assemble(enabled, source, options=mode) == expected, ("indexed", mode))
+
+    # A two-byte change in the indexed field pushes BNE beyond byte range.
+    for disp, prefix in ((127, "667e 2230 0c7f"), (128, "6600 0082 2230 0d20 0080")):
+        block = head + b"\tbne after\n\tmove.l %d(a0,d0.l*4),d1\n\t.space 122\n" % disp + tail
+        expected = assemble(stock, block.replace(b"bne", b"jne"))
+        check(bytes.fromhex(prefix) in expected[0], expected)
+        check(assemble(enabled, block, options=INLINE) == expected, ("indexed branch", disp))
+
+    for operand in (b"(a0,d0)", b"(a0,d0.l*3)", b"(a0,d0.l*2*4)", b"(a0,d0.l*0)",
+                    b"(a0,d8.l)", b"(d0,d1.l)", b"a0(d1.l*4)", b"(pc,d1.l*2)",
+                    b"before(a0,d1.l*2)",
+                    b"(4+4,a0,d0.w)", b"(2147483648,a0,d1.l)", b"-2147483649(a0,d1.l)"):
+        error = assemble(enabled, head + b"\tmove.l %s,d0\n" % operand + tail,
+                         options=INLINE, fail=True)
+        check(error.count("Error:") == 1 and "--opforge-inline" in error
+              and operand.decode() in error, error)
+    native = head + b"\tmove.l (a0,d0),d1\n" + tail
+    check(assemble(enabled, native, options=INLINE_MIXED) == assemble(stock, native),
+          "unsized index fallback")
+    print("PASS ordinary inline indexing, scale, displacement widths and branch layout")
+
+
 def memory_indirect(stock, enabled):
     head = (b"#NO_APP\n\t.text\n\t.globl before,after\n\tpea 2.w\n"
             b"\tjne after\nbefore:\n#APP\n")
@@ -775,6 +816,7 @@ def direct(disabled, enabled, prefix):
     integer_branches(stock, enabled)
     unquoted(stock, disabled, enabled)
     inline_scope(stock, enabled)
+    ordinary_indexed(stock, enabled)
     memory_indirect(stock, enabled)
     multiline_block(stock, enabled)
 
@@ -895,16 +937,31 @@ def multiline_c(gcc, flags, level, use):
     print(f"PASS {level} multiline C inline assembly, local label and per-instruction fallback")
 
 
-def indirect_c(gcc, flags, level, use):
-    source = HERE / "indirect.c"
+def memory_program(args, use, name):
+    source = HERE / (name + ".c")
+    run(*args, "-S", source, "-o", name + ".s")
+    text = Path(name + ".s").read_text()
+    blocks = "\n".join(re.findall(r"^#APP\n(.*?)^#NO_APP", text, re.M | re.S))
+    check(".opforge" not in text and blocks, (name, blocks))
+
+    def build(*options):
+        run(*args, *options, "-c", source, "-o", name + ".o")
+        run(*args, *options, "-c", HERE / (name + "-main.c"), "-o", name + "-main.o")
+        run(*args, name + "-main.o", name + ".o", "-o", name)
+        return tuple(Path(file).read_bytes() for file in (name + ".o", name + "-main.o", name))
+
+    reference = build()
+    check(build(use, GCC_INLINE) == reference, ("strict memory object or executable", name, args))
+    return blocks
+
+
+def memory_c(gcc, flags, level, use):
     for frame, base, first, second in (("-fomit-frame-pointer", "sp", 4, 8),
                                         ("-fno-omit-frame-pointer", "a5", 8, 12)):
         args = [gcc, *flags, level, frame]
-        run(*args, "-S", source, "-o", "indirect.s")
-        text = Path("indirect.s").read_text()
-        blocks = "\n".join(re.findall(r"^#APP\n(.*?)^#NO_APP", text, re.M | re.S))
+        blocks = memory_program(args, use, "indirect")
         p, q = f"[{first},{base}]", f"[{second},{base}]"
-        check(".opforge" not in text and f"add.l ({q})," in blocks, (frame, blocks))
+        check(f"add.l ({q})," in blocks, (frame, blocks))
         if level == "-O2":
             for value in (f"move.l ({p},4),", f",({p},8)", f"not.l ({p},-4)",
                           f"addq.l #1,({p},-4)", f"move.l ({q},8),({p},4)"):
@@ -916,17 +973,13 @@ def indirect_c(gcc, flags, level, use):
         else:
             check(re.search(r"move\.l \(a[0-7]\),d[0-7]", blocks), blocks)
 
-        def build(*options):
-            run(*args, *options, "-c", source, "-o", "indirect.o")
-            run(*args, *options, "-c", HERE / "indirect-main.c", "-o", "indirect-main.o")
-            run(*args, "indirect-main.o", "indirect.o", "-o", "indirect")
-            return tuple(Path(name).read_bytes() for name in
-                         ("indirect.o", "indirect-main.o", "indirect"))
-
-        reference = build()
-        check(build(use, GCC_INLINE) == reference,
-              f"strict memory operands, C caller or executable mismatch at {level} {frame}")
-    print(f"PASS {level} GCC m, =m and +m inline operands with and without a frame pointer")
+        blocks = memory_program(args, use, "indexed")
+        check(re.search(r"move\.l 8\(a[0-7],d[0-7]\.l\*4\),d[0-7]", blocks), blocks)
+        check(re.search(r"add\.l 128\(a[0-7],d[0-7]\.w\*4\),d[0-7]", blocks), blocks)
+        ea = r"\(a[0-7],d[0-7]\.l\*4\)" if level == "-O2" else r"\(a[0-7]\)"
+        check(re.search(r"move\.l " + ea + r",d[0-7]", blocks), blocks)
+        check(re.search(r"move\.l d[0-7]," + ea, blocks), blocks)
+    print(f"PASS {level} GCC indirect and indexed inline operands with and without a frame pointer")
 
 
 def compiler(prefix, disabled, enabled):
@@ -940,7 +993,7 @@ def compiler(prefix, disabled, enabled):
     for level in ("-O0", "-O2"):
         plain_c(gcc, flags, level, use, enabled)
         multiline_c(gcc, flags, level, use)
-        indirect_c(gcc, flags, level, use)
+        memory_c(gcc, flags, level, use)
         probe_link(gcc, flags, level, use, "fixed", "_transform")
         probe_link(gcc, flags, level, use, "external", "_External", "_address")
         probe_link(gcc, flags, level, use, "addends", "_Table", "_second")

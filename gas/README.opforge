@@ -12,7 +12,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at 19a436bdc2bba416f1a830abd37e65a037f40185. Use paths without spaces.
+worktree at 7d15eb4479b9fa4f51744f8c0c402cc8dfe2d725. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -36,7 +36,8 @@ exported symbol offsets, absolute relocations before and after extension
 words, signed addends, odd-address warnings, integer branches at all three
 widths, cascading relaxation, signed range limits, invalid inputs, strict
 and mixed assembly, inline scope across nested inputs and branches, fixed
-memory-indirect addressing and rejection of the extension in the disabled build.
+indexed and memory-indirect addressing, and rejection of the extension in
+the disabled build.
 
 With the Apollo SDK installed, run the full suite from the same directory.
 It uses the SDK assembler as an independent reference, checks labels with
@@ -221,6 +222,19 @@ sp + 4 and reads the longword at that pointer plus 4. Both work with
 strict -Wa,--opforge-inline. An "a" constraint is still useful for a
 register you address explicitly. Use "+a" if the instruction changes it.
 
+For an array whose address is in a register, use (An,Xn.L*4),
+d(An,Xn.L*4) or (d,An,Xn.L*4). The base is A0-A7 or SP. The optional
+signed displacement defaults to zero. Offsets from -128 through 127 use
+the brief extension. Other signed 32-bit offsets use a word or long
+displacement in a full extension. For example, 8(a0,d0.l*4) addresses
+element d0 + 2 of an array of longwords at a0.
+
+The indexed.c example uses "m" and "=m" for rows[row][column]. Apollo
+GCC 6.5.0b computes the address before the block at -O0. At -O2 it
+emits a scaled index directly in the load and store. The indexed_sum
+block also exercises a signed word index and both extension sizes at
+both optimization levels.
+
 For ([bd,An],od) use A0-A7 or SP. Omit a displacement with its comma, as
 in ([8,sp]) or ([a0],4). Zero and omitted fields use the null displacement.
 Other signed literals independently select a word or long, up to 32 bits.
@@ -234,8 +248,9 @@ An index uses D0-D7, A0-A7 or SP with .W or .L and an optional scale of
 
 Strict mode rejects an unsized index because Apollo GAS and opForge have
 different default index widths. It also rejects indexes on both sides of
-the same bracket and memory-indirect instructions that depend on a symbol
-or the PC. Use the existing opt-in fallback for unsupported GAS forms.
+the same bracket and indexed or memory-indirect instructions that depend
+on a symbol or the PC. Use the existing opt-in fallback for unsupported
+GAS forms.
 
 Use the variables and working directory from the plain.c example. Try
 -O0 and -O2 with -fomit-frame-pointer and -fno-omit-frame-pointer in flags.
@@ -253,6 +268,13 @@ Run in a fresh directory. Expect exit 0 and the following console line.
 The caller also writes six big-endian longwords to output.bin. Define
 CONSOLE_ONLY when compiling the caller to skip file output.
 
+For the ordinary indexed case, build indexed.c and indexed-main.c with
+the same commands, replacing indirect with indexed throughout. Expect
+exit 0, the following console line and three big-endian longwords in
+output.bin (12345678 AABBCCDD 0000002A).
+
+    indexed 12345678 aabbccdd 42
+
 Instruction contract
 --------------------
 
@@ -267,7 +289,7 @@ EOF, preserving GAS recovery for ordinary strings and nested inputs.
 opForge checks the mnemonic, size and operand combination.
 For fixed instructions use no operands, D0-D7, A0-A7, SP, (An), (An)+,
 -(An), a signed literal displacement from An or SP (-32768 to 32767),
-or the fixed scalar pointer forms above.
+or the fixed scalar indexed and pointer forms above.
 Fixed 128-bit AMMX instructions can also use V0-V31 directly. Vector
 operands cannot be combined with symbolic fixups.
 Use moveq, addq or subq for literal immediates. Other immediate forms can
@@ -965,6 +987,16 @@ downloaded file digests. The console line and all 24 output bytes matched
 the expected values and the corresponding FS-UAE runs. These results cover
 the scalar instructions in indirect.c. AmigaCtl reported FPGA without a
 core build number.
+
+Ordinary indexed inline operands, 2027-01-02
+--------------------------------------------
+
+Apollo GCC 6.5.0b built indexed.c and indexed-main.c for -m68080 with
+-Wa,--opforge-inline and no fallback. Both objects and the linked program
+matched the stock Apollo tools byte for byte in all 24 combinations of
+-O0, -O1, -O2, -O3, -Os and -Og with frame pointer omission and verbose
+assembly independently enabled and disabled. At -O0 and -O2 the builds
+with a -m68040 caller and a -m68080 inline body also matched.
 
 Toolchain baseline
 ------------------
