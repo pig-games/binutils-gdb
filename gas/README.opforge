@@ -1353,12 +1353,29 @@ composed-main.o left both src and dst unresolved. The direct tests also
 compared a nearby and a distant read, with a six-byte destination
 extension after the field in both cases.
 
-For execution, the four strict -m68080 probe objects were linked with
-a -m68040 caller and runtime. All four ran serially on FS-UAE (A4000,
-68040) with fresh matching start and completion markers, exit 0 and
-the exact console line and 16 output bytes above. The caller checked
-the loaded and stored values, pointer identity and surrounding guards.
-No A6000 run was performed for this probe.
+All eight phase 5.1 runs passed. Each pair used byte-identical -m68080
+objects for composed.c. The caller and link used -m68040 for FS-UAE
+(A4000, 68040) and -m68080 for the physical A6000. The hardware builds
+used binutils 042255e6 and opForge 55e71c33 without GAS fallback.
+All four hardware executables matched stock Apollo GAS byte for byte.
+
+    Level   Frame option              FS-UAE exit   AmigaCtl job       A6000 exit
+    -O0     -fomit-frame-pointer           0        000000a400000602       0
+    -O0     -fno-omit-frame-pointer        0        000000a40000060b       0
+    -O2     -fomit-frame-pointer           0        000000a400000614       0
+    -O2     -fno-omit-frame-pointer        0        000000a40000061d       0
+
+The caller checked loads, stores, pointer identity and surrounding guards.
+Every run printed the same line and wrote the same 16 bytes to output.bin,
+shown as four big-endian longwords.
+
+    composed 12345678 89abcdef 2468ace0 12345678
+    0000002A 89ABCDEF 2468ACE0 12345678
+
+The host verified fresh FS-UAE start and completion markers, AmigaCtl
+fixture and download digests, exit codes and both outputs. The A6000 ran
+Exec 51.3 with AmigaCtl build 11 in session 164 throughout. AmigaCtl
+identified the CPU as FPGA and supplied no core build number.
 
 Toolchain baseline
 ------------------
