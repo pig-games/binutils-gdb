@@ -12,7 +12,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at 9ff44f256ad00cf9224714c86f175e28c2f277ed. Use paths without spaces.
+worktree at 5da90780813063bfb014ac4668af67085c32e330. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -34,8 +34,9 @@ The disabled assembler supplies the ordinary GAS reference. Tests compare
 complete Hunk objects and diagnostics and check instruction encodings,
 exported symbol offsets, absolute relocations before and after extension
 words, signed addends, odd-address warnings, integer branches at all three
-widths, cascading relaxation, signed range limits, invalid inputs, strict
-and mixed assembly, inline scope across nested inputs and branches, fixed
+widths, numeric labels, DBcc, FBcc, FDBcc, cascading relaxation,
+signed range limits, invalid inputs, strict and mixed assembly, inline
+scope across nested inputs and branches, fixed
 indexed and memory-indirect addressing, address-register aliases, MOVEM
 lists, register pairs and rejection of the extension in the disabled build.
 
@@ -128,11 +129,11 @@ fails. For example, an accepted branch still needs a same-section target.
 
 Use decimal literals without leading zeros, or 0x and 0X for a complete
 hexadecimal immediate such as #0xff. An optional sign follows the #.
-GAS can read 010 as octal, 1b as a backward label and $10 as a symbol.
-Strict mode rejects these ambiguous forms. Fallback lets GAS interpret
-them, as well as native register aliases such as fp, MRI syntax and forms
-outside the fragment contract. Use an explicit .opforge string for
-opForge-specific literal syntax.
+GAS reads 010 as octal and $10 as a symbol. Strict mode rejects these
+ambiguous forms. Use 1b and 1f only as branch targets in this mode.
+Fallback lets GAS interpret ambiguous literals, native register aliases
+such as fp, MRI syntax and forms outside the fragment contract. Use an
+explicit .opforge string for opForge-specific literal syntax.
 
 Inside the selected scope opForge takes precedence even for mnemonics
 GAS knows. For example, move.l 0(a0),d0 retains its displacement word
@@ -172,8 +173,8 @@ symbols. Avoid using these names for symbols inside opForge blocks.
 GCC still chooses its own registers for constraints. A8-A15 (B0-B7) are
 available in supported forms such as movex.l a8,d25. Use the opForge
 pair syntax for MOVE2, for example move2.w (a8)+,.pair(d10,d25).
-Keep extended registers out of MOVEM lists, indexes and relocatable
-instructions.
+Integer DBcc also accepts extended data registers. Keep extended
+registers out of MOVEM lists, indexes and symbolic memory operands.
 
 Build the C probe with the variables from the plain.c example.
 
@@ -397,7 +398,7 @@ and division, and CHK.W. Other indexed addressing, arithmetic in
 displacements and numeric absolute addresses are excluded.
 The extension also accepts one bare symbol or symbolic immediate source
 when the package supplies exactly one absolute 32-bit field. Explicit
-PC-relative operands and integer branches require a definition in the
+PC-relative operands and branches require a definition in the
 same section as described below. Keep label definitions and directives
 outside the quotes.
 See documentation/libopforge-c-api.md in opForge for the exact API contract.
@@ -672,8 +673,8 @@ probe failed its data check under FS-UAE. The current probe checks both
 ends of the buffer, all six results and the sum. Expect exit 0 and the
 28 bytes listed under PC-relative extension results.
 
-Integer branches
-----------------
+Branches and loops
+------------------
 
     .text
     moveq #3,d0
@@ -693,10 +694,21 @@ BMI, BGE, BLT, BGT or BLE. BHS and BLO are aliases for BCC and BCS.
 Targets accept the same signed addends as ABS32. A branch can also use
 a case-sensitive .L name followed by one or more ASCII letters, digits
 or underscores, including GCC's .L2. The target must be defined in the
-same section and cannot be weak. Explicit widths, numeric addresses,
-1f/1b local labels, DBcc and floating-point branches remain unsupported.
+same section and cannot be weak. GAS resolves 1f to the next definition
+of 1 and 1b to the preceding definition, even across #APP boundaries.
+Use a decimal number from 0 to 2147483647 without leading zeros and a
+lowercase direction. Bare numeric branch addresses are invalid.
 
-The opForge package supplies an unresolved word template (for BNE,
+For example, with an unsigned C variable count in the range 1 to 65536
+and a separate unsigned accumulator sum, this loop adds 3 per iteration.
+
+    __asm__ volatile ("subq.l #1,%[count]\n\t"
+                      "1: addq.l #3,%[sum]\n\t"
+                      "dbra %[count],1b"
+                      : [count] "+&d" (count), [sum] "+d" (sum)
+                      : : "cc");
+
+For unsized integer branches the package supplies a word template (BNE,
 66 00 00 00). OPFORGE_FIXUP_BRANCH_BE gives its target, signed addend
 and offset 2. GAS interns the symbol and feeds the opcode to BRANCHBWL,
 as it does for jra, jbsr and jcc-family instructions. It measures from
@@ -705,6 +717,35 @@ displacement must fit a signed byte, word or long. Byte values 0 and
 -1 introduce longer forms, so GAS widens both during relaxation.
 Ordinary GAS retains its original behavior, including the diagnostic
 for a reserved -1 byte in a jne. No external Hunk relocation is needed.
+
+Use .s or .b to force a byte, .w to force a word and .l to force a long
+integer branch. GAS checks reach after layout. If a byte would be 0 or
+-1, or if a fixed displacement overflows, assembly fails even with GAS
+fallback. Unsuffixed floating-point FBcc starts with a word and can
+grow to a long. FBcc.w and FBcc.l keep the specified width.
+
+DBRA (DBF) and the other integer DBcc loops take a data register and
+target. GAS can expand an unsuffixed loop to reach a distant target
+using a short skip and BRA.L. DBcc.w, DBcc.l and every floating-point
+FDBcc keep a signed 16-bit displacement. The suffix selects the counter
+width. GAS checks for an even displacement before preserving the low
+bit that selects a long counter. An extended register prefix or FDBcc
+condition word moves the PC base to byte 4. FDBcc uses D0-D7 only.
+
+The control.c inline probe combines an asm goto with forced byte, word
+and long branches, a DBRA loop and repeated numeric labels. Use the
+plain.c variables above. For FS-UAE append -m68040 after $flags on the
+caller and link lines only, keeping control.o unchanged.
+
+    "$cc" $flags -B"$work/with/bin/" -Wa,--opforge-inline \
+        -c "$examples/control.c" -o control.o
+    "$cc" $flags -c "$examples/control-main.c" -o control-main.o
+    "$cc" $flags control-main.o control.o -o control
+
+Expect exit 0 and the line below. The caller also writes these four
+big-endian longwords to output.bin unless compiled with -DCONSOLE_ONLY.
+
+    control 00000001 00000004 00000016 80000000
 
 Use GCC asm goto to declare every outgoing C label. Keep the condition
 test and the branch in the same statement, as in branches.c. GCC replaces

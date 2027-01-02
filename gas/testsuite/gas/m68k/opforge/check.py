@@ -449,12 +449,91 @@ def integer_branches(stock, enabled):
     for tail in (b"", b".data\ntarget: .long 1\n"):
         ordinary = b".text\n jbsr target\n" + tail
         check(assemble(enabled, ordinary) == assemble(stock, ordinary), ordinary)
-    for insn in (b"bra.s t", b"bra.b t", b"bsr.w t", b"bne.l t", b"dbra d0,t", b"fbne t",
-                 b"bra #t", b"bra t(pc)", b"bra t-t", b"bra .L1+2+4", b"bra 1b", b"bra $",
+    for insn in (b"bra.x t", b"dbra a0,t", b"dbra.b d0,t", b"fbne.s t", b"fdbne d8,t",
+                 b"bra #t", b"bra t(pc)", b"bra t-t", b"bra .L1+2+4", b"bra 1b+1f", b"bra $",
                  b"bra .L1-2147483649", b"bra .L1+2147483648", b"bra .L1 junk"):
         error = assemble(enabled, b'.text\n .opforge "%s"\n.L1:\nt: rts\n' % insn, fail=True)
         check("unit.s:2:" in error and "same section" not in error, error)
     print("PASS integer branches, reserved bytes, cascading relaxation and signed limits")
+
+
+def inline_control_flow(stock, enabled):
+    def block(body):
+        return b"#NO_APP\n.text\n#APP\n" + body + b"\n#NO_APP\n rts\n"
+
+    def compare(body, reference=None):
+        expected = assemble(stock, block(reference or body))
+        actual = assemble(enabled, block(body), options=INLINE)
+        check(actual == expected, ("inline branch layout", body, actual[1], expected[1]))
+        check(assemble(enabled, block(body), options=INLINE_MIXED) == actual, body)
+        code = actual[0]
+        return code[code.index(struct.pack(">I", 0x3e9)) + 8:]
+
+    # Every explicit width is binding, even with a nearby target. Multiple
+    # instances of a GAS numeric label can straddle the inline boundary.
+    compare(b"0: nop\n bra.s 1f\n nop\n1: bne.b 0b\n bsr.w 1f\n1: bgt.l 1b\n"
+            b" dbra d4,1b\n dbne.w d7,0b\n dbra.l d0,1b\n fbne 1b\n fbeq.l 0b\n fdbne d3,0b")
+    compare(b"12: nop\n bra.w 12b+2\n bne.w 2+12f\n12: nop\n"
+            b"#NO_APP\n bra.w 12b\n7: nop\n#APP\n dbra d3,7b\n bra.l 7f\n#NO_APP\n7: nop\n#APP")
+    compare(b"1: nop\n bne 1b", b"1: nop\n jne 1b")
+    compare(b" dbra d0,done\n nop\ndone: nop")
+    compare(b" dbra d0,far\n .space 33000\nfar: nop")
+    compare(b" fbeq far\n .space 33000\nfar: nop", b" fbeq.l far\n .space 33000\nfar: nop")
+    layout = (b" bne near\n dbra d2,far\n .space 122\nnear: move.l #_Ext+4,d1\n"
+              b" .space 33000\nfar: nop")
+    check(compare(layout, layout.replace(b"bne", b"jne")).startswith(
+          bytes.fromhex("6600 0088 51ca 0004 6006 60ff")), "loop expansion moves branch and Hunk field")
+
+    # Independent byte checks also cover spellings the stock assembler lacks.
+    for source, expected in [
+            (b"bra.s here-126", "6080"), (b"bsr.b here+129", "617f"),
+            (b"bne.w here-32766", "6600 8000"), (b"bra.l here+2", "60ff 00000000"),
+            (b"fbne.w here+32769", "f28e 7fff"), (b"fbne.l here+1", "f2ce ffffffff"),
+            (b"dbra.l d0,here-32766", "51c8 8001"), (b"dblo.w d3,here", "55cb fffe"),
+            (b"dbhs.l d31,here", "710f 54cf fffd"), (b"dbne e0,here", "7105 56c8 fffc"),
+            (b"fdbne.w d1,here", "f249 000e fffc"), (b"fdbra.l d3,here", "f24b 0000 fffd"),
+            (b"dbra d0,here-2147483640", "51c8 0004 6006 60ff 80000000")]:
+        for insn, options in [(source, INLINE), (b'.opforge "%s"' % source, ())]:
+            obj, warnings = assemble(enabled, block(b"here: " + insn), options=options)
+            start = obj.index(struct.pack(">I", 0x3e9)) + 8
+            check(not warnings and obj[start:].startswith(bytes.fromhex(expected)), (insn, obj, warnings))
+
+    # Check every predicate in one batch. The repeated local labels make
+    # assertions independent of the preceding instruction's length.
+    lines, words = [], []
+    for family, predicates in [
+            ("db", "t f hi ls cc cs ne eq vc vs pl mi ge lt gt le"),
+            ("fb", "f eq ogt oge olt ole ogl or un ueq ugt uge ult ule ne t "
+                   "sf seq gt ge lt le gl gle ngle ngl nle nlt nge ngt sne st")]:
+        for i, cond in enumerate(predicates.split()):
+            if family == "db":
+                lines.append(f"1: db{cond} d5,1b")
+                words.extend([0x50cd + (i << 8), 0xfffe])
+            else:
+                lines.extend([f"1: fb{cond} 1b", f"1: fdb{cond}.l d1,1b"])
+                words.extend([0xf280 + i, 0xfffe, 0xf249, i, 0xfffd])
+    obj, warnings = assemble(enabled, block("\n".join(lines).encode()), options=INLINE)
+    start = obj.index(struct.pack(">I", 0x3e9)) + 8
+    check(not warnings and obj[start:].startswith(struct.pack(f">{len(words)}H", *words)),
+          "integer and floating predicates")
+
+    for body, diagnostic in [
+            (b"1: bra.b 1b+1", "out of range"), (b"1: bsr.s 1b+2", "out of range"),
+            (b"1: bne.b 1b-127", "out of range"), (b"1: bne.s 1b+130", "out of range"),
+            (b"1: bne.w 1b+32770", "out of range"), (b"1: fbne.w 1b-32767", "out of range"),
+            (b"1: bra.l 1b-2147483647", "out of range"),
+            (b"1: dbra d0,1b-2147483642", "out of range"),
+            (b"1: dbra.w d0,1b+32770", "out of range"), (b"1: dbra.l d0,1b-32768", "out of range"),
+            (b"1: fdbne d0,1b+32772", "out of range"),
+            (b"1: dbra d0,1b+1", "must be even"), (b"1: dbra.l d0,1b-1", "must be even"),
+            (b"1: fdbne.w d0,1b+1", "must be even"),
+            (b" bra.s 2b", "same section"), (b" dbra d2,12f", "same section"),
+            (b" fbne missing", "same section"), (b" fdbne d2,other\n.data\nother: .long 1", "same section"),
+            (b" bne.s after\n bsr far\n .space 122\nafter: nop\n .space 33000\nfar: nop", "out of range")]:
+        for options in (INLINE, INLINE_MIXED):
+            error = assemble(enabled, block(body), options=options, fail=True)
+            check("unit.s:4:" in error and diagnostic in error and "\x02" not in error, (body, error))
+    print("PASS inline numeric labels, fixed widths, counter and floating branches, layout and range errors")
 
 
 def unquoted(stock, disabled, enabled):
@@ -511,9 +590,9 @@ def unquoted(stock, disabled, enabled):
 
     # These are genuine GAS forms. In particular 010 is octal, 1b names
     # a backward label and fp is a register. Never reinterpret them silently.
-    for instruction in (b"move.l #1+2,d0", b"jne done", b"dbra d0,done", b"move.l 4(a0,d0),d1",
+    for instruction in (b"move.l #1+2,d0", b"jne done", b"move.l 4(a0,d0),d1",
                         b"add.l %d0,%d1", b"moveq #010,d0", b"moveq #0b10,d0",
-                        b"move.l #$10,d0", b"move.l _a0b+010,d0", b"bne 1b", b"move.l fp,d0",
+                        b"move.l #$10,d0", b"move.l _a0b+010,d0", b"move.l #1b,d0", b"move.l fp,d0",
                         b"move.l #_" + b"x" * 256 + b",d0"):
         source = b".text\n1: nop\n " + instruction + b"\ndone: rts\n"
         error = assemble(enabled, source, fail=True, options=STRICT)
@@ -942,6 +1021,7 @@ def direct(disabled, enabled, prefix):
     absolute_fields(stock, enabled)
     pc_relative(stock, enabled)
     integer_branches(stock, enabled)
+    inline_control_flow(stock, enabled)
     unquoted(stock, disabled, enabled)
     inline_scope(stock, enabled)
     immediates(stock, enabled)
@@ -1112,6 +1192,11 @@ def inline_operands_c(gcc, flags, level, use):
         check(re.search(r"move\.l " + ea + r",d[0-7]", blocks), blocks)
         check(re.search(r"move\.l d[0-7]," + ea, blocks), blocks)
 
+        blocks = inline_program(args, use, "control")
+        for pattern in (r"bmi\.l \.L[0-9]+", r"beq\.w 1f", r"dbra d[0-7],2b",
+                        r"bra\.s 1f", r"bra\.b 1f"):
+            check(re.search(pattern, blocks), (pattern, blocks))
+
         blocks = inline_program(args, use, "registers")
         for pattern in (r"movem\.l d2-d4/a2-a3,-\(sp\)", r"move\.l d[0-7],a2",
                         r"move\.l d[0-7],a3", r"mulu\.l d4,d3:d2", r"divu\.l 4\(a2\),d3:d2",
@@ -1127,6 +1212,7 @@ def inline_operands_c(gcc, flags, level, use):
                       "-o", "missing-cell", fail=True)
         check("undefined reference" in missing and "Cells" in missing, missing)
     print(f"PASS {level} GCC indirect and indexed inline operands with and without a frame pointer")
+    print(f"PASS {level} GCC asm goto, forced widths, DBRA and repeated numeric labels")
     print(f"PASS {level} GCC address aliases, register lists and paired arithmetic")
     print(f"PASS {level} GCC i and n constraints, external destination and symbolic immediate")
 

@@ -826,6 +826,14 @@ static void m68k_init_arch (void);
 #define BRANCHBWPL	12      /* Branch byte, word or pair of longs
 				   */
 
+#ifdef HAVE_OPFORGE
+/* Terminal states for explicit widths.  The byte is in the opcode.
+   Keep the counter marker separate from the addend until final layout.  */
+#define OPFORGE_FIXED 13
+#define OPFORGE_WORD_COUNTER 2
+#define OPFORGE_LONG_COUNTER 3
+#endif
+
 /* Note that calls to frag_var need to specify the maximum expansion
    needed; this is currently 12 bytes for bne/beq pair.  */
 #define FRAG_VAR_SIZE 12
@@ -903,6 +911,13 @@ relax_typeS md_relax_table[] =
   { 32767, -32768,  2, TAB (IMMREL, LONG) },
   {     0,      0,  6, 0 },
   {     1,      1,  0, 0 },
+#ifdef HAVE_OPFORGE
+
+  {   127,   -128,  0, 0 },
+  { 32767, -32768,  2, 0 },
+  {     0,      0,  4, 0 },
+  {     1,      1,  0, 0 },
+#endif
 };
 
 /* These are the machine dependent pseudo-ops.  These are included so
@@ -4432,33 +4447,67 @@ static bool
 opforge_valid_fragment (opforge_fragment_view fragment,
                         opforge_fragment_fixup_view field)
 {
+  const uint8_t *data = fragment.data;
+  size_t at = field.offset;
+  size_t len = fragment.len;
   size_t width;
 
-  if (!fragment.data || fragment.len < 2 || (fragment.len & 1)
-      || fragment.len > SIZE_MAX - FRAG_VAR_SIZE)
+  if (!data || len < 2 || (len & 1) || len > SIZE_MAX - FRAG_VAR_SIZE)
     return false;
   if (fragment.state == OPFORGE_FRAGMENT_COMPLETE)
     return field.kind == OPFORGE_FIXUP_NONE && !field.symbol;
   if (fragment.state != OPFORGE_FRAGMENT_RELOCATABLE
-      || !field.symbol || !*field.symbol
-      || fragment.len < 4
-      || field.offset < 2 || (field.offset & 1))
+      || !field.symbol || !*field.symbol)
     return false;
 
-  if (field.kind == OPFORGE_FIXUP_ABS32_BE)
-    width = 4;
-  else if (field.kind == OPFORGE_FIXUP_BRANCH_BE)
-    return (field.offset == 2 && fragment.len == 4
-            && (fragment.data[0] & 0xf0) == 0x60
-            && !memcmp (fragment.data + 1, "\0\0\0", 3));
-  else if (field.kind == OPFORGE_FIXUP_PC16_BE
-           && (fragment.data[1] & 0x3f) == 0x3a)
-    width = 2;
-  else
+  if (field.kind == OPFORGE_FIXUP_BRANCH_FIXED_BE && at == 1)
+    return len == 2 && (data[0] & 0xf0) == 0x60 && data[1] == 0;
+  if (at < 2 || (at & 1) || at >= len)
     return false;
 
-  return (field.offset <= fragment.len - width
-          && !memcmp (fragment.data + field.offset, "\0\0\0\0", width));
+  switch (field.kind)
+    {
+    case OPFORGE_FIXUP_ABS32_BE:
+      width = 4;
+      break;
+    case OPFORGE_FIXUP_PC16_BE:
+      if ((data[1] & 0x3f) != 0x3a)
+        return false;
+      width = 2;
+      break;
+    case OPFORGE_FIXUP_BRANCH_BE:
+    case OPFORGE_FIXUP_BRANCH_WL_BE:
+    case OPFORGE_FIXUP_BRANCH_FIXED_BE:
+      if (at != 2 || (len != 4 && len != 6)
+          || (field.kind != OPFORGE_FIXUP_BRANCH_FIXED_BE && len != 4))
+        return false;
+      width = len - at;
+      if ((data[0] & 0xf0) == 0x60)
+        {
+          if (field.kind == OPFORGE_FIXUP_BRANCH_WL_BE
+              || data[1] != (width == 2 ? 0 : 0xff))
+            return false;
+        }
+      else if (field.kind == OPFORGE_FIXUP_BRANCH_BE || data[0] != 0xf2
+               || (data[1] & 0xe0) != (width == 2 ? 0x80 : 0xc0))
+        return false;
+      break;
+    case OPFORGE_FIXUP_COUNTER_BE:
+    case OPFORGE_FIXUP_COUNTER_FIXED_BE:
+      if ((at != 2 && at != 4) || len != at + 2
+          || data[at] || data[at + 1] > 1
+          || (field.kind == OPFORGE_FIXUP_COUNTER_BE && data[at + 1]))
+        return false;
+      if (at == 4 && (bfd_getb16 (data) & 0xfff8) == 0xf248)
+        return field.kind == OPFORGE_FIXUP_COUNTER_FIXED_BE
+               && bfd_getb16 (data + 2) <= 31;
+      return (at == 2 || (data[0] == 0x71
+                          && (data[1] == 5 || data[1] == 10 || data[1] == 15)))
+             && (bfd_getb16 (data + at - 2) & 0xf0f8) == 0x50c8;
+    default:
+      return false;
+    }
+  return (width <= len - at && !memcmp (data + at, "\0\0\0\0", width));
 }
 
 /* A bare GAS address is unsized.  ABSTOPCREL requires a matching opcode
@@ -4495,39 +4544,71 @@ m68k_emit_opforge_fragment (opforge_fragment_view fragment,
   symbolS *symbol = NULL;
   char *start;
 
-  /* The symbol table owns its copy after the report is released.  */
+  /* Only GAS knows the current instance of a directional label.  Resolve
+     it here, after successful admission and before releasing the report.  */
   if (field.kind != OPFORGE_FIXUP_NONE)
-    symbol = symbol_find_or_make (field.symbol);
+    {
+      const char *name = field.symbol;
+      if (ISDIGIT (*name))
+        {
+          char *end;
+          unsigned long number = strtoul (name, &end, 10);
+          if ((*end != 'b' && *end != 'f') || end[1] || number > INT32_MAX)
+            {
+              as_bad (_("invalid opForge numeric label '%s'"), name);
+              return;
+            }
+          name = fb_label_name (number, *end == 'f');
+        }
+      symbol = symbol_find_or_make (name);
+    }
 
   m68k_begin_instruction ();
-  if (relax_absolute || field.kind == OPFORGE_FIXUP_PC16_BE
-      || field.kind == OPFORGE_FIXUP_BRANCH_BE)
+  if (relax_absolute || (symbol && field.kind != OPFORGE_FIXUP_ABS32_BE))
     {
-      int mode;
-      size_t prefix = field.offset;
-      size_t tail = fragment.len - prefix - (relax_absolute ? 4 : 2);
-
-      /* Keep the opcode beside the variable field.  ABSTOPCREL starts
-         in mode 7.2 and restores 7.1 for distant or external symbols.
-         PCREL1632 starts in mode 7.3 and selects 7.2 if short.
-         BRANCHBWL may place a byte in the opcode itself.  */
+      int mode, size = SZ_UNDEF;
+      int tag = relax_absolute ? 0 : OPFORGE_LOCAL_PC;
+      /* The PC base is always the end of the fixed prefix.  A byte
+         displacement occupies the second byte of that prefix.  */
+      size_t prefix = field.offset == 1 ? 2 : field.offset;
+      size_t tail = 0;
       frag_grow (prefix + FRAG_VAR_SIZE);
       start = frag_more (prefix);
       memcpy (start, fragment.data, prefix);
-      if (relax_absolute)
+      switch (field.kind)
         {
+        case OPFORGE_FIXUP_ABS32_BE:
           mode = ABSTOPCREL;
           start[1] = (start[1] & ~0x3f) | 0x3a;
-        }
-      else if (field.kind == OPFORGE_FIXUP_PC16_BE)
-        {
+          tail = fragment.len - prefix - 4;
+          break;
+        case OPFORGE_FIXUP_PC16_BE:
           mode = PCREL1632;
           start[1] |= 1;
+          tail = fragment.len - prefix - 2;
+          break;
+        case OPFORGE_FIXUP_BRANCH_BE:
+          mode = BRANCHBWL;
+          break;
+        case OPFORGE_FIXUP_BRANCH_WL_BE:
+          mode = FBRANCH;
+          break;
+        case OPFORGE_FIXUP_COUNTER_BE:
+          mode = DBCCLBR;
+          break;
+        case OPFORGE_FIXUP_COUNTER_FIXED_BE:
+          tag = fragment.data[prefix + 1] ? OPFORGE_LONG_COUNTER : OPFORGE_WORD_COUNTER;
+          mode = OPFORGE_FIXED;
+          size = SHORT;
+          break;
+        case OPFORGE_FIXUP_BRANCH_FIXED_BE:
+          mode = OPFORGE_FIXED;
+          size = field.offset == 1 ? BYTE : fragment.len == 4 ? SHORT : LONG;
+          break;
+        default:
+          abort ();
         }
-      else
-        mode = BRANCHBWL;
-      frag_var (rs_machine_dependent, FRAG_VAR_SIZE,
-                relax_absolute ? 0 : OPFORGE_LOCAL_PC, TAB (mode, SZ_UNDEF),
+      frag_var (rs_machine_dependent, FRAG_VAR_SIZE, tag, TAB (mode, size),
                 symbol, SEXT (field.addend), start);
       /* A destination extension follows the relaxed field in the next frag.  */
       if (tail)
@@ -4550,7 +4631,7 @@ m68k_emit_opforge_fragment (opforge_fragment_view fragment,
    an octal literal, a numeric local label (1b), or a dollar symbol as
    an opForge integer.  Digits inside names such as D0 and .L012 are OK.  */
 static const char *
-opforge_check_unquoted (const char *source, size_t len)
+opforge_check_unquoted (const char *source, size_t len, const char **local)
 {
   const char *p;
 
@@ -4593,10 +4674,20 @@ opforge_check_unquoted (const char *source, size_t len)
         }
       else if (ISDIGIT (*p))
         {
+          const char *digits = p;
           if (*p == '0' && ISDIGIT (p[1]))
             return _("ambiguous leading zero in unquoted instruction");
           while (ISDIGIT (p[1]))
             ++p;
+          /* Accept one directional label only if opForge subsequently
+             returns this exact spelling as its unresolved target.  */
+          if (!*local && (p[1] == 'b' || p[1] == 'f')
+              && !ISALNUM (p[2]) && p[2] != '_')
+            {
+              *local = digits;
+              ++p;
+              continue;
+            }
           if (ISALPHA (p[1]) || p[1] == '_')
             return _("expected decimal literals or hexadecimal immediates");
         }
@@ -4628,6 +4719,7 @@ m68k_opforge (const char *source, size_t len, bool quoted,
 		     : m68k_opforge_inline ? "--opforge-inline" : "--opforge";
   bool fallback = !quoted && flag_opforge_gas_fallback;
   bool handled = true;
+  const char *local = NULL;
   opforge_asm_report *report;
   opforge_status status;
   opforge_fragment_view fragment;
@@ -4641,7 +4733,7 @@ m68k_opforge (const char *source, size_t len, bool quoted,
 
   if (!quoted)
     {
-      const char *reason = opforge_check_unquoted (source, len);
+      const char *reason = opforge_check_unquoted (source, len, &local);
       if (reason)
         {
           if (!fallback)
@@ -4669,6 +4761,13 @@ m68k_opforge (const char *source, size_t len, bool quoted,
                 (unsigned long) column, message);
       else
         as_bad (_("%s: %s"), name, message ? message : _("encoding failed"));
+    }
+  else if (local && (!field.symbol || !ISDIGIT (*field.symbol)
+                     || strncmp (local, field.symbol, strlen (field.symbol))))
+    {
+      if (!fallback)
+        as_bad (_("%s: numeric local label requires a branch -- %s"), name, source);
+      handled = !fallback;
     }
   else if (!opforge_valid_fragment (fragment, field))
     as_bad (_("unsupported or inconsistent %s fixup"), name);
@@ -5467,6 +5566,9 @@ md_convert_frag_1 (fragS *fragP)
 
   switch (fragP->fr_subtype)
     {
+#ifdef HAVE_OPFORGE
+    case TAB (OPFORGE_FIXED, BYTE):
+#endif
     case TAB (BRANCHBWL, BYTE):
     case TAB (BRABSJUNC, BYTE):
     case TAB (BRABSJCOND, BYTE):
@@ -5568,6 +5670,21 @@ md_convert_frag_1 (fragS *fragP)
 		      fragP->fr_offset, 0, RELAX_RELOC_ABS32, 0);
       fragP->fr_fix += 4;
       break;
+#ifdef HAVE_OPFORGE
+    case TAB (OPFORGE_FIXED, SHORT):
+      /* The low bit selects the counter width only after the displacement
+         has passed the alignment and signed range checks.  */
+      fixP = fix_new (fragP, fragP->fr_fix, 2, fragP->fr_symbol,
+                      fragP->fr_offset + (fragP->fr_var == OPFORGE_LONG_COUNTER),
+                      1, RELAX_RELOC_PC16, 0);
+      fragP->fr_fix += 2;
+      break;
+    case TAB (OPFORGE_FIXED, LONG):
+      fixP = fix_new (fragP, fragP->fr_fix, 4, fragP->fr_symbol,
+                      fragP->fr_offset, 1, RELAX_RELOC_PC32, 0);
+      fragP->fr_fix += 4;
+      break;
+#endif
     case TAB (FBRANCH, SHORT):
       know ((fragP->fr_opcode[1] & 0x40) == 0);
       fixP = fix_new (fragP, fragP->fr_fix, 2, fragP->fr_symbol,
@@ -5777,23 +5894,35 @@ opforge_check_local_pc (fragS *frag, segT section)
       || !relaxable_symbol (symbol))
     as_bad_where (frag->fr_file, frag->fr_line,
                   _("opForge PC-relative target '%s' must be defined in the same section"),
-                  S_GET_NAME (symbol));
+                  decode_local_label_name ((char *) S_GET_NAME (symbol)));
   else
     {
       int64_t disp = (int64_t) S_GET_VALUE (symbol) + frag->fr_offset
                      - (int64_t) frag->fr_address - (int64_t) frag->fr_fix;
       const relax_typeS *state = &md_relax_table[frag->fr_subtype];
-      /* Use the same signed limits as the relaxer.  Its terminal long
-         states have no reach bounds, so check the 32-bit limit here.  */
+      int mode = TABTYPE (frag->fr_subtype);
+      bool counter = (mode == DBCCLBR
+                      || (mode == OPFORGE_FIXED && frag->fr_var != OPFORGE_LOCAL_PC));
+      if (counter && (disp & 1))
+        {
+          as_bad_where (frag->fr_file, frag->fr_line,
+                        _("opForge counter displacement must be even"));
+          return false;
+        }
+      /* DBCCLBR emits a short skip and a BRA.L whose PC is six bytes
+         beyond the original displacement.  Check the actual final field.  */
+      if (frag->fr_subtype == TAB (DBCCLBR, LONG))
+        disp -= 6;
+      /* Terminal long states have zero table bounds. Fixed byte and
+         word states have bounds but no successor.  */
       if (disp >= INT32_MIN && disp <= INT32_MAX
-          && (!state->rlx_more
+          && (!state->rlx_forward
               || (disp >= state->rlx_backward && disp <= state->rlx_forward))
-          && (frag->fr_subtype != TAB (BRANCHBWL, BYTE)
-              || !M68K_RESERVED_BRANCH_BYTE (frag, disp)))
+          && (state->rlx_length != 0 || !M68K_RESERVED_BRANCH_BYTE (frag, disp)))
         return true;
       as_bad_where (frag->fr_file, frag->fr_line,
                     _("opForge PC-relative displacement to '%s' out of range"),
-                    S_GET_NAME (symbol));
+                    decode_local_label_name ((char *) S_GET_NAME (symbol)));
     }
   return false;
 }
@@ -5805,9 +5934,11 @@ md_convert_frag (bfd *abfd ATTRIBUTE_UNUSED,
 		 fragS *fragP)
 {
 #ifdef HAVE_OPFORGE
-  if (fragP->fr_var == OPFORGE_LOCAL_PC
-      && (TABTYPE (fragP->fr_subtype) == BRANCHBWL
-          || TABTYPE (fragP->fr_subtype) == PCREL1632)
+  int mode = TABTYPE (fragP->fr_subtype);
+  if ((mode == OPFORGE_FIXED
+       || (fragP->fr_var == OPFORGE_LOCAL_PC
+           && (mode == BRANCHBWL || mode == PCREL1632
+               || mode == FBRANCH || mode == DBCCLBR)))
       && !opforge_check_local_pc (fragP, sec))
     {
       /* Preserve the relaxed layout on error without creating a relocation.  */
