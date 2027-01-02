@@ -1075,21 +1075,39 @@ fixture and download digests, exit codes and both outputs. The A6000 ran
 Exec 51.3 with AmigaCtl build 11 in session 140. AmigaCtl identified the
 CPU as FPGA and supplied no core build number.
 
-Integer immediates on FS-UAE, 2027-01-02
------------------------------------------
+Integer immediates on FS-UAE and the A6000, 2027-01-02
+------------------------------------------------------
 
-Apollo GCC 6.5.0b compiled immediate.c with opForge b4abe4dc,
--m68080 and strict -Wa,--opforge-inline. The objects and linked programs
-matched the stock Apollo tools in all 24 combinations of -O0, -O1, -O2,
--O3, -Os and -Og with frame pointer omission and verbose assembly
-independently enabled and disabled. At -O0 and -O2 the link also failed
-as expected when the caller's definition of Cells was absent.
+Apollo GCC 6.5.0b compiled immediate.c with binutils 5eadc067 and opForge
+b4abe4dc using -m68080 and -Wa,--opforge-inline without GAS fallback.
+The objects and linked programs matched the stock Apollo tools byte for
+byte in all 24 combinations of -O0, -O1, -O2, -O3, -Os and -Og with frame
+pointer omission and verbose assembly independently enabled and disabled.
+At -O0 and -O2 the link also failed as expected when the caller's
+definition of Cells was absent.
 
-For FS-UAE the inline object stayed identical. The caller and link used
--m68040. All four runs at -O0 and -O2 with and without a frame pointer
-completed on the emulated 68040. The host verified fresh start and
-completion markers, exit 0, "immediate 800000a8 12347" and the eight
-output bytes 80 00 00 A8 00 00 30 3B.
+All eight runs passed. Each pair used the same -m68080 immediate.o.
+The caller (immediate-main.c) and link used -m68040 for FS-UAE's emulated
+68040 and -m68080 for the physical A6000.
+
+    Level   Frame option              FS-UAE exit   AmigaCtl job       A6000 exit
+    -O0     -fomit-frame-pointer           0        0000009200000010       0
+    -O0     -fno-omit-frame-pointer        0        0000009200000019       0
+    -O2     -fomit-frame-pointer           0        0000009200000022       0
+    -O2     -fno-omit-frame-pointer        0        000000920000002b       0
+
+The "i" and "n" operands supplied the mask, addend and shift count.
+The caller verified the transformed value, the address and updated value
+of Cells[1] and both unchanged neighbors. Every run printed the same line
+and wrote the same eight bytes to output.bin.
+
+    immediate 800000a8 12347
+    80 00 00 A8 00 00 30 3B
+
+The host verified fresh FS-UAE start and completion markers, AmigaCtl
+fixture and download digests, exit codes and both outputs. The A6000 ran
+Exec 51.3 with AmigaCtl build 11 in session 146. AmigaCtl identified the
+CPU as FPGA and supplied no core build number.
 
 Toolchain baseline
 ------------------
