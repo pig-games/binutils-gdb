@@ -12,7 +12,7 @@ Build on macOS or Linux
 
 Use this binutils worktree (based on WDrijver/binutils-gdb binutils-gdb-stable
 253c327012d69dd365037df2e3efd7751a9f5791) and the companion pig-games/opForge
-worktree at 62cbb3504ba862711196502697cfd263c295b8e9. Use paths without spaces.
+worktree at 55e71c33cb74413d2584b07b44f0414abd3d5b7b. Use paths without spaces.
 Install the usual host C build tools, GNU make, flex, bison, Perl and zlib
 development files. The enabled build also needs Rust and Cargo with access
 to the locked dependencies. Tests use Python 3.9+. The full local suite
@@ -36,8 +36,8 @@ exported symbol offsets, absolute relocations before and after extension
 words, signed addends, odd-address warnings, integer branches at all three
 widths, numeric labels, DBcc, FBcc, FDBcc, cascading relaxation,
 signed range limits, invalid inputs, strict and mixed assembly, inline
-scope across nested inputs and branches, fixed
-indexed and memory-indirect addressing, address-register aliases, MOVEM
+scope across nested inputs and branches, indexed and memory-indirect
+addressing with a separate absolute operand, address-register aliases, MOVEM
 lists, register pairs and rejection of the extension in the disabled build.
 
 With the Apollo SDK installed, run the full suite from the same directory.
@@ -360,9 +360,33 @@ An index uses D0-D7, A0-A7 or SP with .W or .L and an optional scale of
 
 Strict mode rejects an unsized index because Apollo GAS and opForge have
 different default index widths. It also rejects indexes on both sides of
-the same bracket and indexed or memory-indirect instructions that depend
-on a symbol or the PC. Use the existing opt-in fallback for unsupported
-GAS forms.
+the same bracket, symbols inside an indexed or indirect address, and
+combinations with an explicit PC-relative operand.
+
+A separate operand can carry one absolute symbol and signed byte addend.
+For example, composed.c lets GCC select both memory operands.
+
+    extern unsigned src[4];
+    void store(unsigned *p)
+    {
+        __asm__ volatile ("move.l %1,%0" : "=m" (p[2]) : "m" (src[1]) : "cc");
+    }
+
+At -O2 with the frame pointer omitted this gives the first line below.
+The other examples copy in the opposite direction and store a pointer.
+
+    move.l 4+_src,([4,sp],8)
+    move.l ([4,sp],4),8+_dst
+    move.l #8+_src,([4,sp],4)
+
+A MOVE source field begins at byte 2. A destination field follows all
+source extensions, at byte 8 in the second example. A long symbolic
+immediate can also precede a fixed indexed or indirect destination for
+ADD, SUB, CMP, AND, OR and EOR. GAS resolves the symbol, may shorten a
+local read to PC-relative addressing and emits any Hunk relocation.
+Immediate values and writable addresses keep their four-byte fields.
+Two symbols in one instruction still require explicit GAS fallback where
+supported.
 
 Use the variables and working directory from the plain.c example. Try
 -O0 and -O2 with -fomit-frame-pointer and -fno-omit-frame-pointer in flags.
@@ -387,6 +411,12 @@ output.bin (12345678 AABBCCDD 0000002A).
 
     indexed 12345678 aabbccdd 42
 
+For mixed symbolic and fixed memory operands, use composed.c and
+composed-main.c in the same commands. Expect exit 0 and four big-endian
+longwords in output.bin (0000002A 89ABCDEF 2468ACE0 12345678).
+
+    composed 12345678 89abcdef 2468ace0 12345678
+
 Instruction contract
 --------------------
 
@@ -410,7 +440,7 @@ AND, OR, EOR, shifts, rotates, bit operations, word and long multiplication
 and division, and CHK.W. Other indexed addressing, arithmetic in
 displacements and numeric absolute addresses are excluded.
 The extension also accepts one bare symbol or symbolic immediate source
-when the package supplies exactly one absolute 32-bit field. Explicit
+when the encoder supplies exactly one absolute 32-bit field. Explicit
 PC-relative operands and branches require a definition in the
 same section as described below. Keep label definitions and directives
 outside the quotes.
@@ -1312,6 +1342,23 @@ object and both linked programs matched the successful controls byte for
 byte. The controls were the programs executed. The rebuilt 68080 Hunk
 and the hardware control both had SHA-256
 6c6700c43326db00fed55d0b1a174a6eca29e61c2295701edbf09522ec6b28db.
+
+One symbolic operand with indexed or indirect memory, 2027-01-02
+---------------------------------------------------------------
+
+Apollo GCC 6.5.0b built composed.c with -Wa,--opforge-inline at -O0 and
+-O2, with and without a frame pointer. The complete -m68080 debug objects
+and linked programs matched stock Apollo GAS byte for byte. Omitting
+composed-main.o left both src and dst unresolved. The direct tests also
+compared a nearby and a distant read, with a six-byte destination
+extension after the field in both cases.
+
+For execution, the four strict -m68080 probe objects were linked with
+a -m68040 caller and runtime. All four ran serially on FS-UAE (A4000,
+68040) with fresh matching start and completion markers, exit 0 and
+the exact console line and 16 output bytes above. The caller checked
+the loaded and stored values, pointer identity and surrounding guards.
+No A6000 run was performed for this probe.
 
 Toolchain baseline
 ------------------

@@ -967,6 +967,50 @@ def memory_indirect(stock, enabled):
     print("PASS strict inline memory indirection, independent extensions and opt-in fallback")
 
 
+def composed_memory(stock, enabled):
+    head = b"#NO_APP\n.text\n#APP\n"
+    tail = b"#NO_APP\n\trts\n"
+    addresses = ["(a0,d2.l)", "([8,a5])", "([a3],-32769)", "([4,sp],8)",
+                 "([8,a5],d0.w*2,-8)", "([-32769,a0],d1.l*4,32768)",
+                 "([4,a3,d2.l*4],8)", "([a3,d0.w])"]
+    for disp in (-2147483648, -32769, -32768, -129, -128, -1, 1, 127, 128, 32767, 32768, 2147483647):
+        addresses.append(f"{disp}(a3,a0.l*2)")
+    for symbol, definition in (("4+_External", b""), ("_External-4", b""),
+                               ("_value.123-2", b".data\n_value.123: .long 1\n"),
+                               (".LC0", b".LC0: .long 0\n")):
+        forms = []
+        for ea in addresses:
+            for size in "bwl":
+                forms.extend([f"move.{size} {symbol},{ea}", f"move.{size} {ea},{symbol}"])
+            for op in ("move", "add", "sub", "cmp", "and", "or", "eor"):
+                forms.append(f"{op}.l #{symbol},{ea}")
+        source = head + "".join(f"\t{s}\n" for s in forms).encode() + tail + definition
+        expected = assemble(stock, source)
+        check(not expected[1], expected[1])
+        if not definition:
+            value = "0000 0004" if symbol.startswith("4+") else "ffff fffc"
+            check(bytes.fromhex(f"2fb9 {value} 0162 0004 0008") in expected[0], symbol)
+            check(bytes.fromhex(f"33f7 0162 0004 0008 {value}") in expected[0], symbol)
+        for mode in (INLINE, INLINE_MIXED + ("--opforge-warn-fallback",)):
+            check(assemble(enabled, source, options=mode) == expected, (symbol, mode))
+
+    # GAS may shorten the read field. The entire destination must follow it
+    # at its new offset. A writable address or a pointer value stays long.
+    for pad, opcode in ((0, "2fba"), (33000, "2fb9")):
+        source = (head + b"\tmove.l near,([4,sp],8)\n\tmove.l ([4,sp],8),near\n"
+                  b"\tmove.l #near,([4,sp],8)\n" + tail + b".space %d\nnear: .long 1\n" % pad)
+        expected = assemble(stock, source)
+        check(bytes.fromhex(opcode) in expected[0], ("source width", pad))
+        check(assemble(enabled, source, options=INLINE) == expected, ("local fields", pad))
+
+    for bad in (b"move.l _src,([_base,sp],8)", b"move.l ([4,sp],_offset),_dst",
+                b"move.l _src(pc),([4,sp])", b"move.l _src,(_base,a0,d0.l)",
+                b"move.l _src,_dst", b"move.w #_src,([4,sp])"):
+        error = assemble(enabled, head + b"\t%s\n" % bad + tail, options=INLINE, fail=True)
+        check(error.count("Error:") == 1 and "--opforge-inline" in error, error)
+    print("PASS one GAS relocation before or after a fixed indexed or indirect operand")
+
+
 def multiline_block(stock, enabled):
     # Exercise the GCC block even on hosts without the Apollo SDK. One
     # fallback must leave both surrounding branches eligible for relaxation.
@@ -1081,6 +1125,7 @@ def direct(disabled, enabled, prefix):
     register_operands(stock, enabled)
     ordinary_indexed(stock, enabled)
     memory_indirect(stock, enabled)
+    composed_memory(stock, enabled)
     multiline_block(stock, enabled)
 
 
@@ -1245,6 +1290,21 @@ def inline_operands_c(gcc, flags, level, use):
         check(re.search(r"move\.l " + ea + r",d[0-7]", blocks), blocks)
         check(re.search(r"move\.l d[0-7]," + ea, blocks), blocks)
 
+        blocks = inline_program(args, use, "composed")
+        index = r"\(a[0-7],d[0-7]\.l\*4\)"
+        check(re.search(r"move\.l 8\+_src," + index, blocks), blocks)
+        check(re.search(r"move\.l " + index + r",4\+_dst", blocks), blocks)
+        if level == "-O2":
+            for value in (f"move.l 4+_src,({p},8)", f"move.l ({p},4),8+_dst",
+                          f"move.l #8+_src,({p},4)"):
+                check(value in blocks, (frame, value, blocks))
+            indexed = re.escape(f"({p},") + r"d[0-7]\.l\*4\)"
+            check(re.search(r"move\.l 4\+_src," + indexed, blocks), blocks)
+            check(re.search(r"move\.l " + indexed + r",12\+_dst", blocks), blocks)
+        missing = run(*args, "-nostdlib", "-Wl,-e,_store", "composed.o",
+                      "-o", "missing-composed", fail=True)
+        check("undefined reference" in missing and "src" in missing and "dst" in missing, missing)
+
         blocks = inline_program(args, use, "control")
         for pattern in (r"bmi\.l \.L[0-9]+", r"beq\.w 1f", r"dbra d[0-7],2b",
                         r"bra\.s 1f", r"bra\.b 1f"):
@@ -1269,6 +1329,7 @@ def inline_operands_c(gcc, flags, level, use):
                       "-o", "missing-cell", fail=True)
         check("undefined reference" in missing and "Cells" in missing, missing)
     print(f"PASS {level} GCC indirect and indexed inline operands with and without a frame pointer")
+    print(f"PASS {level} GCC symbolic operands alongside indexed and indirect memory")
     print(f"PASS {level} GCC asm goto, forced widths, DBRA and repeated numeric labels")
     print(f"PASS {level} GCC single-result division with a live D0 marker")
     print(f"PASS {level} GCC address aliases, register lists and paired arithmetic")

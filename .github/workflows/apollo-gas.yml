@@ -38,7 +38,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: pig-games/opForge
-          ref: 62cbb3504ba862711196502697cfd263c295b8e9
+          ref: 55e71c33cb74413d2584b07b44f0414abd3d5b7b
           path: opforge
           persist-credentials: false
 
